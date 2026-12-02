@@ -126,7 +126,12 @@ bool audioQueueBatteryWarning(bool critical,bool preview){
     if(!ready.load()||muted.load())return false;
     Alert a(critical?7:6,-1,preview);return xQueueSend(queue,&a,0)==pdTRUE;
 }
-void audioSetVolume(int percent) {volume=max(0,min(100,percent));Preferences p;p.begin("oa-display",false);p.putUInt("volume",volume);p.end();}
+bool audioSetVolume(int percent,bool save) {
+    volume=max(0,min(100,percent));
+    if(!save)return true;
+    Preferences p;
+    return p.begin("oa-display",false)&&p.putUInt("volume",volume.load())==sizeof(uint32_t);
+}
 bool audioMuted(){return muted.load();}
 bool audioReady(){return ready.load();}
 int audioVolume(){return volume.load();}

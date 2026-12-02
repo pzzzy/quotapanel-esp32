@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.0-alpha.9
+
+- Open Sound from the touchscreen speaker control. Tap or drag the alert volume slider from 0 to 100%. Save the final setting on release and restore it at boot.
+
 ## 0.1.0-alpha.8
 
 - Recover existing accounts over pinned HTTPS using the same device profile as Wi-Fi updates and the default browser. Confirm a fresh quota poll after sign-in.
