@@ -25,6 +25,7 @@ bool powerPage=false;
 bool powerConfirm=false;
 bool soundPage=false,volumeSaveFailed=false;
 constexpr int volumeLeft=26,volumeRight=294;
+int pendingVolume=-1, displayedVolume=-1;
 uint64_t lastAlert=0;
 String alertBanner;uint32_t bannerUntil=0;
 uint8_t* capturedFrame=nullptr;
@@ -182,10 +183,10 @@ void speakerIcon() {
     if(audioMuted())canvas.drawLine(295,8,310,24,color);
     else {canvas.drawLine(308,12,310,15,color);canvas.drawLine(310,15,310,19,color);canvas.drawLine(310,19,308,22,color);}
 }
-void drawSound() {
-    text("< BACK",12,12,MINT);text("SOUND",145,12,WHITE);
-    canvas.drawFastHLine(12,30,296,0x293C51);
-    int level=audioVolume();
+void drawVolume() {
+    int level=pendingVolume<0?audioVolume():pendingVolume;
+    displayedVolume=level;
+    canvas.fillRect(10,42,300,123,BG);
     large(String(level)+"%",20,45);
     right("ALERT VOLUME",300,58,MUTED);
     canvas.fillRoundRect(10,87,300,78,9,CARD);
@@ -194,6 +195,10 @@ void drawSound() {
     if(knob>volumeLeft)canvas.drawFastHLine(volumeLeft,120,knob-volumeLeft,MINT);
     canvas.fillCircle(knob,120,8,MINT);
     text("0%",20,145,MUTED);right("100%",300,145,MUTED);
+}
+void drawSound() {
+    text("< BACK",12,12,MINT);text("SOUND",145,12,WHITE);
+    drawVolume();
     canvas.fillRoundRect(10,177,300,43,8,CARD);
     bool muted=audioMuted();
     text(muted?"UNMUTE":"MUTE",muted?142:148,195,muted?AMBER:WHITE);
@@ -313,8 +318,6 @@ void draw() {
 }
 void touch() {
     static bool down=false;static uint32_t last=0;
-    static bool draggingVolume=false;
-    static int startingVolume=0;
     if(millis()-last<40)return;last=millis();
     Wire.beginTransmission(XZ_TOUCH_ADDR);Wire.write(2);
     if(Wire.endTransmission(false)!=0)return;
@@ -322,14 +325,14 @@ void touch() {
     int n=Wire.read()&15;int xh=Wire.read(),xl=Wire.read(),yh=Wire.read(),yl=Wire.read();
     int rawX=((xh&15)<<8)|xl,rawY=((yh&15)<<8)|yl;
     int x=rawY,y=239-rawX;
-    if(draggingVolume&&(!n||!soundPage)){
-        if(audioVolume()!=startingVolume||volumeSaveFailed)volumeSaveFailed=!audioSetVolume(audioVolume());
-        draggingVolume=false;nextDraw=0;
+    if(pendingVolume>=0&&(!n||!soundPage)){
+        if(soundPage&&(pendingVolume!=audioVolume()||volumeSaveFailed))volumeSaveFailed=!audioSetVolume(pendingVolume);
+        pendingVolume=-1;nextDraw=0;
     }
     if(n>0 && n<=2 && !down && x>=0&&x<320&&y>=0&&y<240){
         if(soundPage){
             if(y<30&&x<100)soundPage=false;
-            else if(n==1&&y>=87&&y<165&&x>=10&&x<310){draggingVolume=true;startingVolume=audioVolume();}
+            else if(n==1&&y>=87&&y<165&&x>=10&&x<310)pendingVolume=audioVolume();
             else if(y>=177&&y<220&&x>=10&&x<310)audioToggleMute();
         }
         else if(y<30&&(powerPage||detailPage<0?x>=287:x>100&&x<205))soundPage=true;
@@ -347,12 +350,11 @@ void touch() {
         else if(detailPage<0){detailPage=y<128?0:1;detailWindow=0;}
         else if(x>160 && y>32){detailWindow++;String body;xSemaphoreTake(stateLock,portMAX_DELAY);body=packet;xSemaphoreGive(stateLock);JsonDocument d;deserializeJson(d,body);if(d["accounts"][detailPage]["windows"].size()<=1)detailPage=-1;}
         else detailPage=-1;
-        nextDraw=0;
+        if(pendingVolume<0)nextDraw=0;
     }
-    if(draggingVolume&&n==1&&x<320){
+    if(pendingVolume>=0&&n==1&&x<320){
         int position=constrain(x,volumeLeft,volumeRight)-volumeLeft;
-        int level=(position*100+(volumeRight-volumeLeft)/2)/(volumeRight-volumeLeft);
-        if(level!=audioVolume()){audioSetVolume(level,false);nextDraw=0;}
+        pendingVolume=(position*100+(volumeRight-volumeLeft)/2)/(volumeRight-volumeLeft);
     }
     down=n>0;
 }
@@ -473,6 +475,15 @@ void loop() {
     if(key&&pressed&&!longPress&&millis()-pressedAt>=1500){audioToggleMute();longPress=true;nextDraw=0;}
     if(!key&&pressed&&!longPress){if(soundPage)soundPage=false;else if(powerPage){powerPage=false;powerConfirm=false;}else{detailPage=detailPage<0?0:detailPage==0?1:-1;detailWindow=0;}nextDraw=0;}
     pressed=key;
-    if((int32_t)(millis()-nextDraw)>=0){draw();nextDraw=millis()+1000;}
+    static uint32_t lastVolumeDraw=0;
+    uint32_t now=millis();
+    if((int32_t)(now-nextDraw)>=0){draw();nextDraw=now+1000;}
+    else if(soundPage&&pendingVolume>=0&&pendingVolume!=displayedVolume&&now-lastVolumeDraw>=125&&!wifiUpdateBusy()){
+        drawVolume();
+        lcd.setClipRect(10,42,300,123);
+        canvas.pushSprite(0,0);
+        lcd.clearClipRect();
+        lastVolumeDraw=now;
+    }
     delay(5);
 }

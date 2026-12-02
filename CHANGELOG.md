@@ -3,6 +3,7 @@
 ## 0.1.0-alpha.9
 
 - Open Sound from the touchscreen speaker control. Tap or drag the alert volume slider from 0 to 100%. Save the final setting on release and restore it at boot.
+- Limit drag previews to the volume area and apply audio gain when the touch is released.
 
 ## 0.1.0-alpha.8
 

@@ -11,6 +11,7 @@
 #include <Preferences.h>
 #include <esp_https_server.h>
 #include <esp_ota_ops.h>
+#include <esp_system.h>
 #include <esp_task_wdt.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/ecdsa.h>
@@ -163,6 +164,7 @@ void wifiUpdateStatus(JsonObject status){
     status["version"]=QP_VERSION;status["sequence"]=QP_SEQUENCE;status["minimumSequence"]=minimumSequence.load();
     status["updating"]=busy.load();status["state"]=state.load();status["pendingVerify"]=pendingVerify.load();status["progress"]=progress.load();
     status["hostname"]=hostname;status["port"]=8443;status["uptime"]=millis()/1000;
+    status["resetReason"]=esp_reset_reason();
     status["accountsHealthy"]=accountsHealthy.load();status["healthyPolls"]=healthyPolls.load();
     auto running=esp_ota_get_running_partition(),boot=esp_ota_get_boot_partition();
     status["runningSlot"]=running?running->label:"unknown";status["bootSlot"]=boot?boot->label:"unknown";
