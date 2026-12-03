@@ -37,10 +37,14 @@ With alpha.8 or later, run `python tools/wifi_update.py reauth` using the same l
 
 Initial account pairing, slot replacement and device profile setup use USB. During reauthorization the firmware verifies the identity already paired to the slot. The computer is only needed while signing in.
 
+## Restarting over Wi-Fi
+
+Run `python tools/wifi_update.py reboot` from the same local network using the paired device profile. The board waits for an active account operation to finish before restarting. The tool checks the new boot ID and reports the restored volume. Use `status` to see the reset reason, how recently the display loop ran, and whether both accounts have fetched fresh data.
+
 ## Security properties and limits
 
 - TLS 1.2 or newer encrypts transport. The updater checks the exact USB-paired certificate fingerprint **before sending HTTP headers or the credential**. This is explicit certificate pinning, not trust-on-first-use, and there is no bypass option. The certificate is a pinned device identity rather than a public-PKI hostname identity.
-- A device-specific bearer credential authorizes status, reauthorization and signed upload requests. The board stores its SHA-256 digest. Status reports per-slot health and request outcomes. Authorization codes travel through the existing HTTPS service and OAuth tokens stay on the ESP32. Listen port: HTTPS 8443; keep it on a trusted LAN, without public port forwarding.
+- A device-specific bearer credential authorizes status, restart, reauthorization and signed upload requests. The board stores its SHA-256 digest. Status reports per-slot health and request outcomes. Authorization codes travel through the existing HTTPS service and OAuth tokens stay on the ESP32. Listen port: HTTPS 8443; keep it on a trusted LAN, without public port forwarding.
 - ECDSA P-256/SHA-256 binds the board identifier, monotonically increasing release sequence, version, image size and SHA-256 digest. The firmware contains only the release **public** key. A leaked device profile permits update requests but cannot sign arbitrary firmware.
 - The sequence must exceed both the running firmware's sequence and its stored accepted-release floor. Replays and signed downgrades are rejected. This is application-level downgrade protection, not an irreversible eFuse counter. Bootloader rollback to a previously working image remains available.
 - Physical/USB access is still trusted. This project does not burn eFuses or enable hardware secure boot/flash encryption. Physical access, a compromised signing key, or a vulnerability in an already trusted firmware can defeat these application-level protections. TLS resource limits and timeouts reduce exposure but do not prevent all LAN denial of service.

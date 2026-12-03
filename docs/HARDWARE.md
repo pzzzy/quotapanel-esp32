@@ -28,7 +28,7 @@ The board definition also identifies microphone data GPIO 6, RGB GPIO 42, and SD
 
 ## Battery display
 
-Tap the power badge in the dashboard header to view BAT-pin voltage, voltage history and battery controls. Back returns to the dashboard; the speaker remains independently tappable. Usage alerts continue on the power page.
+Tap the power badge in the dashboard header to view BAT-pin voltage, voltage history and battery controls. Back returns to the dashboard. The speaker opens Sound, where you can adjust and save the alert volume. Usage alerts continue on both pages.
 
 ### Confirm battery-only operation
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Signed QuotaPanel updates over certificate-pinned HTTPS; no runtime bridge."""
+"""Manage QuotaPanel over certificate-pinned HTTPS."""
 
 import argparse
 import datetime
@@ -256,6 +256,32 @@ def upload(profile, bundle, public_key, host=None):
     )
 
 
+def reboot(profile, host=None):
+    before = request(profile, "GET", "/v1/status", host=host, timeout=10)
+    if "bootId" not in before:
+        raise RuntimeError("Install firmware with Wi-Fi reboot support first.")
+    try:
+        request(profile, "POST", "/v1/reboot", host=host, timeout=10)
+    except IdentityError:
+        raise
+    except (OSError, http.client.HTTPException):
+        # A lost acknowledgement can mean the restart already started.
+        pass
+    end = time.monotonic() + 120
+    while time.monotonic() < end:
+        time.sleep(2)
+        try:
+            after = request(profile, "GET", "/v1/status", host=host, timeout=5)
+        except IdentityError:
+            raise
+        except (OSError, http.client.HTTPException, ValueError):
+            continue
+        if "bootId" in after and after["bootId"] != before["bootId"]:
+            print(f"Reboot verified. Volume is {after['audio']['volume']}%.")
+            return after
+    raise TimeoutError("Reboot not confirmed. Check device status before retrying.")
+
+
 def reauth_operation(profile, host, action, **fields):
     job = secrets.token_hex(16)
 
@@ -339,7 +365,7 @@ def main():
     p = sub.add_parser("pair")
     p.add_argument("--port")
     p.add_argument("--profile", type=Path, default=ROOT / ".local/ota-device.json")
-    for name in ("status", "upload", "reauth"):
+    for name in ("status", "upload", "reauth", "reboot"):
         p = sub.add_parser(name)
         p.add_argument("--profile", type=Path, default=ROOT / ".local/ota-device.json")
         p.add_argument(
@@ -388,6 +414,8 @@ def main():
             )
         elif args.command == "reauth":
             reauth(profile, args.host, args.account, args.no_browser)
+        elif args.command == "reboot":
+            reboot(profile, args.host)
         else:
             upload(
                 profile,

@@ -11,6 +11,7 @@
 #include <Preferences.h>
 #include <esp_https_server.h>
 #include <esp_ota_ops.h>
+#include <esp_system.h>
 #include <esp_task_wdt.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/ecdsa.h>
@@ -28,9 +29,10 @@ namespace {
 httpd_handle_t server=nullptr;
 String certificate,privateKey,authorizationHash,hostname;
 std::atomic<bool> busy{false},pendingVerify{false},accountsHealthy{false},serverReady{false};
+std::atomic<bool> rebootNeedsPause{false};
 std::atomic<uint32_t> minimumSequence{QP_SEQUENCE},progress{0},restartAt{0},lastTick{0},healthyPolls{0};
 std::atomic<const char*> state{"not_configured"};
-uint32_t startedAt=0;
+uint32_t startedAt=0,bootId=0;
 String hex(const uint8_t* data,size_t size){
     String s;s.reserve(size*2);const char* digits="0123456789abcdef";
     for(size_t i=0;i<size;i++){s+=digits[data[i]>>4];s+=digits[data[i]&15];}return s;
@@ -76,9 +78,19 @@ esp_err_t statusHandler(httpd_req_t* request){
     JsonDocument doc;wifiUpdateStatus(doc.to<JsonObject>());String body;serializeJson(doc,body);
     return reply(request,"200 OK",body.c_str());
 }
+esp_err_t rebootHandler(httpd_req_t* request){
+    if(!authorized(request))return reply(request,"401 Unauthorized","{\"error\":\"unauthorized\"}");
+    if(request->content_len)return reply(request,"400 Bad Request","{\"error\":\"invalid_request\"}");
+    if(pendingVerify.load()||busy.load()||restartAt.load())return reply(request,"409 Conflict","{\"error\":\"not_ready\"}");
+    state="rebooting";
+    reply(request,"202 Accepted","{\"accepted\":true}");
+    rebootNeedsPause=true;
+    restartAt=millis()+1000;
+    return ESP_FAIL; // Close this TLS session before the main loop reboots.
+}
 esp_err_t reauthHandler(httpd_req_t* request){
     if(!authorized(request))return reply(request,"401 Unauthorized","{\"error\":\"unauthorized\"}");
-    if(pendingVerify.load()||busy.load())return reply(request,"409 Conflict","{\"error\":\"not_ready\"}");
+    if(pendingVerify.load()||busy.load()||restartAt.load())return reply(request,"409 Conflict","{\"error\":\"not_ready\"}");
     size_t length=request->content_len;
     if(!length||length>2048)return reply(request,"400 Bad Request","{\"error\":\"invalid_request\"}");
     char body[2049];
@@ -90,7 +102,7 @@ esp_err_t reauthHandler(httpd_req_t* request){
 }
 esp_err_t updateHandler(httpd_req_t* request){
     if(!authorized(request))return reply(request,"401 Unauthorized","{\"error\":\"unauthorized\"}");
-    if(pendingVerify.load()||busy.load())return reply(request,"409 Conflict","{\"error\":\"not_ready\"}");
+    if(pendingVerify.load()||busy.load()||restartAt.load())return reply(request,"409 Conflict","{\"error\":\"not_ready\"}");
     if(request->content_len<otaformat::HEADER_SIZE+256 || request->content_len>otaformat::HEADER_SIZE+otaformat::MAX_IMAGE)
         return reply(request,"400 Bad Request","{\"error\":\"invalid_length\"}");
     uint8_t header[otaformat::HEADER_SIZE];otaformat::Metadata metadata;
@@ -163,6 +175,8 @@ void wifiUpdateStatus(JsonObject status){
     status["version"]=QP_VERSION;status["sequence"]=QP_SEQUENCE;status["minimumSequence"]=minimumSequence.load();
     status["updating"]=busy.load();status["state"]=state.load();status["pendingVerify"]=pendingVerify.load();status["progress"]=progress.load();
     status["hostname"]=hostname;status["port"]=8443;status["uptime"]=millis()/1000;
+    status["resetReason"]=esp_reset_reason();
+    status["bootId"]=bootId;status["loopAgeMs"]=millis()-lastTick.load();
     status["accountsHealthy"]=accountsHealthy.load();status["healthyPolls"]=healthyPolls.load();
     auto running=esp_ota_get_running_partition(),boot=esp_ota_get_boot_partition();
     status["runningSlot"]=running?running->label:"unknown";status["bootSlot"]=boot?boot->label:"unknown";
@@ -180,7 +194,7 @@ bool wifiUpdateConfigure(const String& encoded){
     Preferences p;bool saved=p.begin("qp-ota",false,"accounts")&&p.putString("config",encoded)==encoded.length()&&p.getString("config","")==encoded;p.end();return saved;
 }
 void wifiUpdateBegin(){
-    startedAt=millis();lastTick=millis();
+    startedAt=millis();lastTick=startedAt;bootId=esp_random();
     hostname="quotapanel-"+String((uint32_t)(ESP.getEfuseMac()>>24)&0xffffff,HEX);
     const auto running=esp_ota_get_running_partition();esp_ota_img_states_t imageState;
     pendingVerify=esp_ota_get_state_partition(running,&imageState)==ESP_OK&&imageState==ESP_OTA_IMG_PENDING_VERIFY;
@@ -194,10 +208,12 @@ void wifiUpdateBegin(){
     xTaskCreate(monitor,"ota-health",4096,nullptr,1,nullptr);
 }
 void wifiUpdateTick(){
-    lastTick=millis();uint32_t reboot=restartAt.load();if(reboot&&(int32_t)(millis()-reboot)>=0)ESP.restart();
+    uint32_t now=millis();lastTick=now;
+    uint32_t reboot=restartAt.load();
+    if(reboot&&(int32_t)(now-reboot)>=0&&(!rebootNeedsPause.load()||nativePauseForUpdate(0)))ESP.restart();
     static uint32_t retry=0;
-    if(!server&&certificate.length()&&WiFi.status()==WL_CONNECTED&&(int32_t)(millis()-retry)>=0){
-        retry=millis()+30000;
+    if(!server&&certificate.length()&&WiFi.status()==WL_CONNECTED&&(!retry||(int32_t)(now-retry)>=0)){
+        retry=now+30000;
         httpd_ssl_config_t config=HTTPD_SSL_CONFIG_DEFAULT();config.port_secure=8443;
         config.httpd.max_open_sockets=2;config.httpd.stack_size=14336;
         config.httpd.recv_wait_timeout=10;config.httpd.send_wait_timeout=10;
@@ -207,7 +223,8 @@ void wifiUpdateTick(){
             httpd_uri_t status={};status.uri="/v1/status";status.method=HTTP_GET;status.handler=statusHandler;
             httpd_uri_t update={};update.uri="/v1/update";update.method=HTTP_POST;update.handler=updateHandler;
             httpd_uri_t auth={};auth.uri="/v1/reauth";auth.method=HTTP_POST;auth.handler=reauthHandler;
-            if(httpd_register_uri_handler(server,&status)!=ESP_OK||httpd_register_uri_handler(server,&update)!=ESP_OK||httpd_register_uri_handler(server,&auth)!=ESP_OK){httpd_ssl_stop(server);server=nullptr;state="server_failed";}
+            httpd_uri_t rebootUri={};rebootUri.uri="/v1/reboot";rebootUri.method=HTTP_POST;rebootUri.handler=rebootHandler;
+            if(httpd_register_uri_handler(server,&status)!=ESP_OK||httpd_register_uri_handler(server,&update)!=ESP_OK||httpd_register_uri_handler(server,&auth)!=ESP_OK||httpd_register_uri_handler(server,&rebootUri)!=ESP_OK){httpd_ssl_stop(server);server=nullptr;state="server_failed";}
             else{serverReady=true;if(MDNS.begin(hostname.c_str()))MDNS.addService("quotapanel","tcp",8443);state=pendingVerify.load()?"verifying":"ready";}
         }else {server=nullptr;state="server_failed";}
     }

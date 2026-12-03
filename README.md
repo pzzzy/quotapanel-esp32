@@ -15,7 +15,7 @@ A standalone desk display for two ChatGPT/Codex accounts: allowance, credits, ba
 - Shows remaining included allowance, subscription credits, banked reset count, and earliest returned expiration.
 - Estimates time until included allowance is exhausted using recent and historical consumption. Shows confidence and a sensitivity range; estimates are conditional on future usage continuing at a similar pace.
 - Announces 10%, 5%, exhaustion, detected resets, inferred banked-reset use, and newly gained resets. Speech and chimes are embedded and work offline.
-- Keeps history and warning latches through reboot. Boots with sound on at 100% by default and honors a saved volume setting. Tap the speaker to mute until reboot, or hold BOOT for 1.5 seconds to toggle sound.
+- Keeps history, warning latches, and alert volume through reboot. The default volume is 100%. Tap the speaker to adjust the volume or mute until reboot.
 
 Credits are subscription/Codex credits, **not dollars or OpenAI API billing credits**. The firmware does not buy credits, redeem resets, send prompts, or run models.
 
@@ -78,7 +78,8 @@ python tools/quotapanel.py ports
 | Tap the upper-left corner | Return to overview |
 | Tap the right side of details | Cycle available allowance windows |
 | Short BOOT press | Cycle overview / account 1 / account 2 |
-| Hold BOOT 1.5 seconds, or tap speaker | Mute/unmute |
+| Tap the speaker or the sound label in account details | Open Sound. Tap or drag the volume slider and release to save. |
+| Hold BOOT 1.5 seconds | Mute/unmute |
 | `volume 25` | Set persistent volume (0–100) |
 | `alert warning_5 --account 2` | Play a local demo; does not change account data |
 

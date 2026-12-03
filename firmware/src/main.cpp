@@ -23,6 +23,9 @@ bool configured = false;
 int detailPage = -1, detailWindow = 0;
 bool powerPage=false;
 bool powerConfirm=false;
+bool soundPage=false,volumeSaveFailed=false;
+constexpr int volumeLeft=26,volumeRight=294;
+int pendingVolume=-1, displayedVolume=-1;
 uint64_t lastAlert=0;
 String alertBanner;uint32_t bannerUntil=0;
 uint8_t* capturedFrame=nullptr;
@@ -180,6 +183,27 @@ void speakerIcon() {
     if(audioMuted())canvas.drawLine(295,8,310,24,color);
     else {canvas.drawLine(308,12,310,15,color);canvas.drawLine(310,15,310,19,color);canvas.drawLine(310,19,308,22,color);}
 }
+void drawVolume() {
+    int level=pendingVolume<0?audioVolume():pendingVolume;
+    displayedVolume=level;
+    canvas.fillRect(10,42,300,123,BG);
+    large(String(level)+"%",20,45);
+    right("ALERT VOLUME",300,58,MUTED);
+    canvas.fillRoundRect(10,87,300,78,9,CARD);
+    int knob=volumeLeft+((volumeRight-volumeLeft)*level+50)/100;
+    canvas.drawFastHLine(volumeLeft,120,volumeRight-volumeLeft,0x2A3A4E);
+    if(knob>volumeLeft)canvas.drawFastHLine(volumeLeft,120,knob-volumeLeft,MINT);
+    canvas.fillCircle(knob,120,8,MINT);
+    text("0%",20,145,MUTED);right("100%",300,145,MUTED);
+}
+void drawSound() {
+    text("< BACK",12,12,MINT);text("SOUND",145,12,WHITE);
+    drawVolume();
+    canvas.fillRoundRect(10,177,300,43,8,CARD);
+    bool muted=audioMuted();
+    text(muted?"UNMUTE":"MUTE",muted?142:148,195,muted?AMBER:WHITE);
+    if(volumeSaveFailed)text("VOLUME NOT SAVED",12,232,AMBER);
+}
 uint32_t batteryColor(const battery::Reading& r){return !r.valid||!r.confirmed?MUTED:r.percentage<=5?RED:r.percentage<=15?AMBER:MINT;}
 void batteryBadge(){
     auto r=batteryReading();uint32_t color=batteryColor(r);
@@ -253,21 +277,23 @@ void draw() {
     String body,net;uint32_t received;
     xSemaphoreTake(stateLock,portMAX_DELAY);body=packet;net=networkState;received=packetAt;xSemaphoreGive(stateLock);
     canvas.fillScreen(BG);
-    if(powerPage) {
-        // Usage alerts keep running while the battery page is open.
-        if(body.length()){JsonDocument doc;deserializeJson(doc,body);processAlerts(doc,doc["now"].as<int64_t>()+(uint32_t)(millis()-received)/1000);}
+    JsonDocument doc;
+    if(body.length())deserializeJson(doc,body);
+    int64_t now=doc["now"].as<int64_t>()+(uint32_t)(millis()-received)/1000;
+    processAlerts(doc,now);
+    if(soundPage) {
+        drawSound();
+    } else if(powerPage) {
         drawPower();
     } else if(!configured || body.isEmpty()) {
         batteryBadge();
+        speakerIcon();
         text("QUOTAPANEL",20,25,MINT,2);
         large("ESP32",20,65,WHITE);
         text(configured?net:"READY TO PAIR",20,120,AMBER);
         text(!configured?"Run quotapanel.py configure":nativeEnabled()?"Connecting automatically...":"Pair accounts with the USB tool",20,145,MUTED);
         text("Wi-Fi + direct OpenAI connection",20,162,MUTED);
     } else {
-        JsonDocument doc;deserializeJson(doc,body);
-        int64_t now=doc["now"].as<int64_t>()+(uint32_t)(millis()-received)/1000;
-        processAlerts(doc,now);
         uint32_t freshness=nativeEnabled()?90000:15000;
         if(detailPage>=0)drawDetails(doc["accounts"][detailPage],now,WiFi.status()==WL_CONNECTED && millis()-received<freshness);
         else {
@@ -299,10 +325,19 @@ void touch() {
     int n=Wire.read()&15;int xh=Wire.read(),xl=Wire.read(),yh=Wire.read(),yl=Wire.read();
     int rawX=((xh&15)<<8)|xl,rawY=((yh&15)<<8)|yl;
     int x=rawY,y=239-rawX;
+    if(pendingVolume>=0&&(!n||!soundPage)){
+        if(soundPage&&(pendingVolume!=audioVolume()||volumeSaveFailed))volumeSaveFailed=!audioSetVolume(pendingVolume);
+        pendingVolume=-1;nextDraw=0;
+    }
     if(n>0 && n<=2 && !down && x>=0&&x<320&&y>=0&&y<240){
-        if(powerPage){
-            if(y<30&&x>=287)audioToggleMute();
-            else if(y<30&&x<100){powerPage=false;powerConfirm=false;}
+        if(soundPage){
+            if(y<30&&x<100)soundPage=false;
+            else if(n==1&&y>=87&&y<165&&x>=10&&x<310)pendingVolume=audioVolume();
+            else if(y>=177&&y<220&&x>=10&&x<310)audioToggleMute();
+        }
+        else if(y<30&&(powerPage||detailPage<0?x>=287:x>100&&x<205))soundPage=true;
+        else if(powerPage){
+            if(y<30&&x<100){powerPage=false;powerConfirm=false;}
             else if(powerConfirm&&y>=184&&y<=224){if(x<155){if(batterySetMode(true))powerConfirm=false;}else if(x>=165)powerConfirm=false;}
             else if(!powerConfirm&&y>=217){
                 if(x>=212)audioQueueBatteryWarning(false,true);
@@ -310,13 +345,16 @@ void touch() {
             }
         }
         else if(detailPage<0&&y<30&&x>=145&&x<235){powerPage=true;}
-        else if(y<30 && ((detailPage<0&&x>=287)||(detailPage>=0&&x>100&&x<205))){audioToggleMute();}
         else if(detailPage>=0&&y<30&&x<100){detailPage=-1;}
         else if(y<30){} // Header labels are not account or sound buttons.
         else if(detailPage<0){detailPage=y<128?0:1;detailWindow=0;}
         else if(x>160 && y>32){detailWindow++;String body;xSemaphoreTake(stateLock,portMAX_DELAY);body=packet;xSemaphoreGive(stateLock);JsonDocument d;deserializeJson(d,body);if(d["accounts"][detailPage]["windows"].size()<=1)detailPage=-1;}
         else detailPage=-1;
-        nextDraw=0;
+        if(pendingVolume<0)nextDraw=0;
+    }
+    if(pendingVolume>=0&&n==1&&x<320){
+        int position=constrain(x,volumeLeft,volumeRight)-volumeLeft;
+        pendingVolume=(position*100+(volumeRight-volumeLeft)/2)/(volumeRight-volumeLeft);
     }
     down=n>0;
 }
@@ -395,7 +433,7 @@ void serialCommands() {
             } else if(line.startsWith("ALERT ")) {
                 int kind=-1,account=0;sscanf(line.c_str(),"ALERT %d %d",&kind,&account);
                 Serial.println(audioQueueAlert(kind,account)?"OK ALERT":"ERROR AUDIO");
-            } else if(line.startsWith("VOLUME ")) {audioSetVolume(line.substring(7).toInt());Serial.println("OK VOLUME");
+            } else if(line.startsWith("VOLUME ")) {Serial.println(audioSetVolume(line.substring(7).toInt())?"OK VOLUME":"ERROR VOLUME STORAGE");
             } else if(line.startsWith("VIEW ")) {detailPage=line.substring(5).toInt();if(detailPage<0||detailPage>1)detailPage=-1;detailWindow=0;nextDraw=0;Serial.println("OK VIEW");}
             else if(line.startsWith("CONFIG "))configure(line.substring(7));
 
@@ -435,8 +473,17 @@ void loop() {
     bool key=digitalRead(XZ_BOOT_KEY)==LOW;
     if(key&&!pressed){pressedAt=millis();longPress=false;}
     if(key&&pressed&&!longPress&&millis()-pressedAt>=1500){audioToggleMute();longPress=true;nextDraw=0;}
-    if(!key&&pressed&&!longPress){if(powerPage){powerPage=false;powerConfirm=false;}else{detailPage=detailPage<0?0:detailPage==0?1:-1;detailWindow=0;}nextDraw=0;}
+    if(!key&&pressed&&!longPress){if(soundPage)soundPage=false;else if(powerPage){powerPage=false;powerConfirm=false;}else{detailPage=detailPage<0?0:detailPage==0?1:-1;detailWindow=0;}nextDraw=0;}
     pressed=key;
-    if((int32_t)(millis()-nextDraw)>=0){draw();nextDraw=millis()+1000;}
+    static uint32_t lastVolumeDraw=0;
+    uint32_t now=millis();
+    if(!nextDraw||(int32_t)(now-nextDraw)>=0){draw();nextDraw=now+1000;}
+    else if(soundPage&&pendingVolume>=0&&pendingVolume!=displayedVolume&&now-lastVolumeDraw>=125&&!wifiUpdateBusy()){
+        drawVolume();
+        lcd.setClipRect(10,42,300,123);
+        canvas.pushSprite(0,0);
+        lcd.clearClipRect();
+        lastVolumeDraw=now;
+    }
     delay(5);
 }
