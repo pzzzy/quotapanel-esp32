@@ -477,7 +477,7 @@ void loop() {
     pressed=key;
     static uint32_t lastVolumeDraw=0;
     uint32_t now=millis();
-    if((int32_t)(now-nextDraw)>=0){draw();nextDraw=now+1000;}
+    if(!nextDraw||(int32_t)(now-nextDraw)>=0){draw();nextDraw=now+1000;}
     else if(soundPage&&pendingVolume>=0&&pendingVolume!=displayedVolume&&now-lastVolumeDraw>=125&&!wifiUpdateBusy()){
         drawVolume();
         lcd.setClipRect(10,42,300,123);

@@ -4,6 +4,8 @@
 
 - Open Sound from the touchscreen speaker control. Tap or drag the alert volume slider from 0 to 100%. Save the final setting on release and restore it at boot.
 - Limit drag previews to the volume area and apply audio gain when the touch is released.
+- Add authenticated Wi-Fi reboot and boot diagnostics. Keep immediate redraws and update service retries working across long uptimes.
+- Losslessly compress the 5% and 10% speech clips to recover USB recovery image space.
 
 ## 0.1.0-alpha.8
 

@@ -7,6 +7,7 @@
 #include <driver/i2s.h>
 #include <atomic>
 #include <math.h>
+#include <esp32s3/rom/miniz.h>
 #include "codec_es8311.h"
 #include "voices.generated.h"
 #include "voice_mulaw.h"
@@ -90,6 +91,22 @@ template<size_t N> bool voice(const uint8_t (&samples)[N]) {
         if(!writeSamples(pcm,n))return false;
     }return true;
 }
+bool voiceCompressed(const uint8_t* encoded,size_t inputBytes,size_t pcmBytes,bool play=true) {
+    auto* decoder=static_cast<tinfl_decompressor*>(ps_malloc(sizeof(tinfl_decompressor)));
+    auto* pcm=static_cast<uint8_t*>(ps_malloc(pcmBytes));
+    bool ok=false;
+    if(decoder&&pcm){
+        tinfl_init(decoder);
+        size_t input=inputBytes,output=pcmBytes;
+        ok=tinfl_decompress(decoder,encoded,&input,pcm,pcm,&output,
+            TINFL_FLAG_PARSE_ZLIB_HEADER|TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF)==TINFL_STATUS_DONE
+            &&input==inputBytes&&output==pcmBytes;
+    }
+    free(decoder);
+    if(ok&&play)ok=writeSamples(reinterpret_cast<int16_t*>(pcm),pcmBytes/sizeof(int16_t));
+    free(pcm);
+    return ok;
+}
 void worker(void*) {
     Alert alert;
     for(;;) {
@@ -100,7 +117,7 @@ void worker(void*) {
         bool ok=chime(alert.type>=6?(alert.type==7?0:5):alert.type);
         if(alert.type>=6){if(ok)ok=voice(voice_battery_low);}
         else ok=ok&&(alert.account==0?voice(voice_primary):voice(voice_secondary))&&tone(0,100);
-        if(ok)switch(alert.type){case 0:ok=voice(voice_exhausted);break;case 1:ok=voice(voice_reset);break;case 2:ok=voice(voice_banked_used);break;case 3:ok=voice(voice_banked_gained);break;case 4:ok=voice(voice_warning_10);break;case 5:ok=voice(voice_warning_5);break;}
+        if(ok)switch(alert.type){case 0:ok=voice(voice_exhausted);break;case 1:ok=voice(voice_reset);break;case 2:ok=voice(voice_banked_used);break;case 3:ok=voice(voice_banked_gained);break;case 4:ok=voiceCompressed(voice_warning_10,sizeof(voice_warning_10),voice_warning_10_pcm_bytes);break;case 5:ok=voiceCompressed(voice_warning_5,sizeof(voice_warning_5),voice_warning_5_pcm_bytes);break;}
         if(ok){tone(0,80);played.fetch_add(1);}else if(!muted.load())failed.fetch_add(1);
         vTaskDelay(pdMS_TO_TICKS(80));digitalWrite(kAmpEnable,HIGH);i2s_zero_dma_buffer(kI2sPort);
         vTaskDelay(pdMS_TO_TICKS(350));
@@ -110,6 +127,10 @@ void worker(void*) {
 void audioBegin() {
     pinMode(kAmpEnable,OUTPUT);digitalWrite(kAmpEnable,HIGH);
     Preferences p;p.begin("oa-display",true);muted=false;volume=p.getUInt("volume",kDefaultVolume);p.end();
+    // Confirm the on-chip decoder and its PSRAM workspace before reporting
+    // audio ready. This also covers a new image's OTA health check.
+    if(!voiceCompressed(voice_warning_10,sizeof(voice_warning_10),voice_warning_10_pcm_bytes,false)||
+       !voiceCompressed(voice_warning_5,sizeof(voice_warning_5),voice_warning_5_pcm_bytes,false))return;
     if(!initI2s())return;
     if(!codecEs8311Begin()){i2s_driver_uninstall(kI2sPort);return;}
     queue=xQueueCreate(8,sizeof(Alert));

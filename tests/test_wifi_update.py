@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from wifi_update import sign, verify, PinnedHTTPS, private_write, upload, IdentityError
-from wifi_update import reauth, reauth_operation
+from wifi_update import reauth, reauth_operation, reboot
 from flash import verify_bundle
 
 
@@ -27,6 +27,29 @@ class WifiUpdate(unittest.TestCase):
         header = (ROOT / "firmware/src/ota_public_key.h").read_text()
         self.assertIn(public, header)
         self.assertNotIn("PRIVATE KEY", header)
+
+    def test_reboot_checks_boot_identity_after_lost_ack_without_replaying(self):
+        before = {"bootId": 1, "uptime": 5, "audio": {"volume": 99}}
+        old_boot = {**before, "uptime": 7}
+        new_boot = {**before, "bootId": 2, "uptime": 1}
+        with (
+            patch(
+                "wifi_update.request",
+                side_effect=[before, OSError(), old_boot, new_boot],
+            ) as send,
+            patch("wifi_update.time.sleep"),
+            patch("builtins.print"),
+        ):
+            self.assertEqual(reboot({}), new_boot)
+        self.assertEqual(
+            [call.args[1:3] for call in send.call_args_list],
+            [
+                ("GET", "/v1/status"),
+                ("POST", "/v1/reboot"),
+                ("GET", "/v1/status"),
+                ("GET", "/v1/status"),
+            ],
+        )
 
     def test_lost_callback_reply_is_recovered_without_replaying_code(self):
         with patch(
