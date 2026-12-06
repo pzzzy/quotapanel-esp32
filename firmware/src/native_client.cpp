@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Standalone HTTPS polling, authentication and bounded recovery.
 #include "native_client.h"
+#include "alerts_audio.h"
 #include "wifi_update.h"
 #include <ArduinoJson.h>
 #include <WiFi.h>
@@ -371,6 +372,7 @@ void pollAccounts(){
         if(valid){any=true;cached[slot].clear();nativeDataUpdate(slot,session["account"].as<String>(),usage,credits,cached[slot].to<JsonObject>(),time(nullptr));}
         else {all=false;cached[slot]["label"]=slot==0?"PRIMARY":"SECONDARY";cached[slot]["error"]=accountError(report);}
         bool reauth=report["reauthRequired"]|false;
+        audioObserveSignIn(slot,reauth,valid);
         cached[slot]["reauthRequired"]=reauth;
         JsonObject summary=status["accounts"][slot].to<JsonObject>();summary["ok"]=valid;
         summary["error"]=cached[slot]["error"];summary["expires"]=report["expires"];

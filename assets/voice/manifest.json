@@ -43,5 +43,10 @@
     "text": "Battery low. Please charge.",
     "seconds": 1.788,
     "sha256": "e0fcaceef5f9d9c451f39896b4aa8ec789771438b554350a7a11827b9f71fa50"
+  },
+  "sign_in": {
+    "text": "Please sign in again.",
+    "seconds": 1.254,
+    "sha256": "78ac043395038b26825d510cf80c170efc24120c1bd201a2d847e2d72ff33e26"
   }
 }

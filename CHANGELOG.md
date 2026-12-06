@@ -2,6 +2,9 @@
 
 ## 0.1.0-alpha.9
 
+- Announce each account that needs sign-in once, with its own chime and a latch that survives reboot. A successful data poll rearms that account.
+- Store every voice clip losslessly, including the battery warning. Decode the full spoken message before playback to avoid processing gaps between clips.
+
 - Open Sound from the touchscreen speaker control. Tap or drag the alert volume slider from 0 to 100%. Save the final setting on release and restore it at boot.
 - Limit drag previews to the volume area and apply audio gain when the touch is released.
 - Add authenticated Wi-Fi reboot and boot diagnostics. Keep immediate redraws and update service retries working across long uptimes.

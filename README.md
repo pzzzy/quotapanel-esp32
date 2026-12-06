@@ -16,6 +16,7 @@ A standalone desk display for two ChatGPT/Codex accounts: allowance, credits, ba
 - Estimates time until included allowance is exhausted using recent and historical consumption. Shows confidence and a sensitivity range; estimates are conditional on future usage continuing at a similar pace.
 - Announces 10%, 5%, exhaustion, detected resets, inferred banked-reset use, and newly gained resets. Speech and chimes are embedded and work offline.
 - Keeps history, warning latches, and alert volume through reboot. The default volume is 100%. Tap the speaker to adjust the volume or mute until reboot.
+- Uses a distinct chime and names the account when sign-in is required. Each account is announced once per sign-out, including across reboots.
 
 Credits are subscription/Codex credits, **not dollars or OpenAI API billing credits**. The firmware does not buy credits, redeem resets, send prompts, or run models.
 

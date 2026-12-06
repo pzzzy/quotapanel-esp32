@@ -40,6 +40,8 @@ This responds to a new workload faster than a lifetime average without pretendin
 
 The LCD and touch mapping both default to the landscape orientation rotated 180° from alpha.2. Every boot starts unmuted; mute is session-only. Volume and alert warning latches remain persistent, so rebooting does not replay an already delivered threshold warning.
 
+A confirmed sign-in requirement announces the affected account once. The audio task saves a separate latch per account before starting speech. A fresh successful poll clears only that account's latch. Connection failures leave the latch unchanged. While muted or at 0% volume, a pending sign-in alert waits for audible playback.
+
 ## Alerts and bank expiration
 
 Thresholds trigger on crossing 10% or 5%, with per-window latches that rearm for a new allowance cycle. A jump past both announces the more urgent threshold. Exhaustion, reset and bank events take precedence as appropriate. Startup observations establish a baseline instead of treating every existing state as a new event.

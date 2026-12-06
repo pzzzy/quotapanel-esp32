@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "../firmware/src/battery_model.h"
 #include "../firmware/src/battery_runtime.h"
-#include "../firmware/src/voice_mulaw.h"
 #include <cassert>
 #include <limits>
 int main(){
@@ -67,5 +66,4 @@ int main(){
     reboot.commit(2);assert(!reboot.update(320000,true,true,3500)); // No duplicate low after critical.
     WarningLatch interrupted;interrupted.update(0,true,true,3640);interrupted.update(50000,false,true,3640);
     assert(!interrupted.update(60000,true,true,3640));assert(interrupted.update(120000,true,true,3640)==1);
-    assert(decodeMulaw(255)==0&&decodeMulaw(127)==0&&decodeMulaw(128)==32124&&decodeMulaw(0)==-32124);
 }
