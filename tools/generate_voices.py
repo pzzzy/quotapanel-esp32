@@ -20,8 +20,20 @@ PHRASES = {
     "warning_10": "Warning. Ten percent or less of your allowance remains.",
     "warning_5": "Warning. Five percent or less of your allowance remains.",
     "battery_low": "Battery low. Please charge.",
+    "sign_in": "Please sign in again.",
 }
-COMPRESSED = {"warning_10", "warning_5"}
+
+
+def pack_pcm(samples):
+    """Store exact PCM as little-endian 16-bit differences compressed by zlib."""
+    encoded = array.array("H")
+    previous = 0
+    for sample in samples:
+        encoded.append((sample - previous) & 0xFFFF)
+        previous = sample
+    if sys.byteorder != "little":
+        encoded.byteswap()
+    return zlib.compress(encoded.tobytes(), level=9)
 
 
 def main():
@@ -51,7 +63,7 @@ def main():
         "// SPDX-License-Identifier: CC0-1.0",
         "#pragma once",
         "#include <stdint.h>",
-        "// Piper LJ Speech; 22050 Hz mono signed PCM. See assets/README.md.",
+        "// Piper LJ Speech; losslessly packed 22050 Hz PCM. See assets/README.md.",
     ]
     manifest = {}
     previous = (
@@ -119,15 +131,9 @@ def main():
                 w.setsampwidth(2)
                 w.setframerate(22050)
                 w.writeframes(raw)
-        kind, encoded = "int16_t", values
-        if name == "battery_low":
-            kind, encoded = "uint8_t", [mulaw(x) for x in values]
-        elif name in COMPRESSED:
-            kind, encoded = "uint8_t", zlib.compress(raw, level=9)
-            header.append(
-                f"static constexpr unsigned voice_{name}_pcm_bytes = {len(raw)};"
-            )
-        header.append(f"static const {kind} voice_{name}[] PROGMEM = {{")
+        encoded = pack_pcm(values)
+        header.append(f"static constexpr unsigned voice_{name}_pcm_bytes = {len(raw)};")
+        header.append(f"static const uint8_t voice_{name}[] PROGMEM = {{")
         for i in range(0, len(encoded), 24):
             header.append(",".join(map(str, encoded[i : i + 24])) + ",")
         header.append("};")
@@ -140,14 +146,6 @@ def main():
     (ROOT / "firmware/src/voices.generated.h").write_text("\n".join(header) + "\n")
     if not args.pack_only:
         (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-
-
-def mulaw(sample):
-    sign = 0x80 if sample < 0 else 0
-    magnitude = min(abs(sample), 32635) + 132
-    exponent = max(0, magnitude.bit_length() - 8)
-    mantissa = (magnitude >> (exponent + 3)) & 15
-    return (~(sign | (exponent << 4) | mantissa)) & 255
 
 
 if __name__ == "__main__":

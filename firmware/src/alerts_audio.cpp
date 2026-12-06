@@ -10,13 +10,24 @@
 #include <esp32s3/rom/miniz.h>
 #include "codec_es8311.h"
 #include "voices.generated.h"
-#include "voice_mulaw.h"
 #include "battery_monitor.h"
+#include "sign_in_alert.h"
 namespace {
 constexpr int kI2cSda=16,kI2cScl=15,kAmpEnable=1;
 constexpr i2s_port_t kI2sPort=I2S_NUM_0;
 constexpr int kDefaultVolume=100;
+constexpr int kSignIn=8;
 struct Alert {int type;int account;bool preview=false;Alert(int t=0,int a=0,bool p=false):type(t),account(a),preview(p){}};
+struct Clip {const uint8_t* data;size_t bytes;size_t pcmBytes;};
+#define CLIP(name) {voice_##name,sizeof(voice_##name),voice_##name##_pcm_bytes}
+constexpr Clip accountNames[]={CLIP(primary),CLIP(secondary)};
+constexpr Clip messages[]={CLIP(exhausted),CLIP(reset),CLIP(banked_used),CLIP(banked_gained),
+    CLIP(warning_10),CLIP(warning_5),CLIP(battery_low),CLIP(battery_low),CLIP(sign_in)};
+#undef CLIP
+tinfl_decompressor* decoder;
+uint16_t* speech;
+std::atomic<signInAlert::State> signInState[2]{
+    {signInAlert::State::Unknown},{signInAlert::State::Unknown}};
 QueueHandle_t queue;
 std::atomic<bool> ready{false},muted{false};
 std::atomic<int> volume{kDefaultVolume};
@@ -53,7 +64,8 @@ bool writeSamples(const int16_t* mono,size_t count) {
     for(size_t offset=0;offset<count;offset+=128) {
         if(muted.load())return false;
         size_t n=min((size_t)128,count-offset);
-        for(size_t i=0;i<n;i++)stereo[i*2]=stereo[i*2+1]=(int32_t)mono[offset+i]*volume.load()/100;
+        int level=volume.load();
+        for(size_t i=0;i<n;i++)stereo[i*2]=stereo[i*2+1]=(int32_t)mono[offset+i]*level/100;
         size_t sent=0;uint32_t deadline=millis()+100;
         while(sent<n*4 && (int32_t)(deadline-millis())>0) {
             size_t written=0;
@@ -80,44 +92,86 @@ bool tone(float hz,int duration) {
     return true;
 }
 bool chime(int kind) {
-    static const float notes[6][3]={{660,440,330},{523.25,659.25,783.99},{783.99,587.33,783.99},{659.25,830.61,987.77},{659.25,523.25,659.25},{523.25,392,523.25}};
+    static const float notes[7][3]={{660,440,330},{523.25,659.25,783.99},{783.99,587.33,783.99},{659.25,830.61,987.77},{659.25,523.25,659.25},{523.25,392,523.25},{440,740,554}};
     for(int i=0;i<3;i++)if(!tone(notes[kind][i],kind==0?180:125)||!tone(0,45))return false;
     return tone(0,180);
 }
-template<size_t N> bool voice(const int16_t (&samples)[N]) {return writeSamples(samples,N);}
-template<size_t N> bool voice(const uint8_t (&samples)[N]) {
-    int16_t pcm[128];for(size_t at=0;at<N;at+=128){size_t n=min((size_t)128,N-at);
-        for(size_t i=0;i<n;i++)pcm[i]=decodeMulaw(samples[at+i]);
-        if(!writeSamples(pcm,n))return false;
-    }return true;
-}
-bool voiceCompressed(const uint8_t* encoded,size_t inputBytes,size_t pcmBytes,bool play=true) {
-    auto* decoder=static_cast<tinfl_decompressor*>(ps_malloc(sizeof(tinfl_decompressor)));
-    auto* pcm=static_cast<uint8_t*>(ps_malloc(pcmBytes));
-    bool ok=false;
-    if(decoder&&pcm){
-        tinfl_init(decoder);
-        size_t input=inputBytes,output=pcmBytes;
-        ok=tinfl_decompress(decoder,encoded,&input,pcm,pcm,&output,
-            TINFL_FLAG_PARSE_ZLIB_HEADER|TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF)==TINFL_STATUS_DONE
-            &&input==inputBytes&&output==pcmBytes;
+bool unpack(const Clip& clip,uint16_t* samples) {
+    tinfl_init(decoder);
+    size_t input=clip.bytes,output=clip.pcmBytes;
+    auto* pcm=reinterpret_cast<uint8_t*>(samples);
+    if(tinfl_decompress(decoder,clip.data,&input,pcm,pcm,&output,
+        TINFL_FLAG_PARSE_ZLIB_HEADER|TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF)!=TINFL_STATUS_DONE
+        ||input!=clip.bytes||output!=clip.pcmBytes)return false;
+    uint16_t sample=0;
+    for(size_t i=0;i<output/sizeof(uint16_t);i++){
+        sample+=samples[i];
+        samples[i]=sample;
     }
-    free(decoder);
-    if(ok&&play)ok=writeSamples(reinterpret_cast<int16_t*>(pcm),pcmBytes/sizeof(int16_t));
-    free(pcm);
-    return ok;
+    return true;
+}
+bool prepareSpeech() {
+    size_t nameBytes=0,messageBytes=0;
+    for(const auto& clip:accountNames)nameBytes=max(nameBytes,clip.pcmBytes);
+    for(const auto& clip:messages)messageBytes=max(messageBytes,clip.pcmBytes);
+    decoder=static_cast<tinfl_decompressor*>(ps_malloc(sizeof(tinfl_decompressor)));
+    speech=static_cast<uint16_t*>(ps_malloc(nameBytes+messageBytes));
+    if(!decoder||!speech)return false;
+    for(const auto& clip:accountNames)if(!unpack(clip,speech))return false;
+    for(const auto& clip:messages)if(!unpack(clip,speech))return false;
+    return true;
+}
+bool nextSignInAlert(Alert& alert) {
+    static uint32_t lastFailedSave=0;
+    if(lastFailedSave&&millis()-lastFailedSave<10000)return false;
+    // A normal poll or a mute toggle must not write flash unless a latch changes.
+    static uint8_t announced=0;
+    static bool loaded=false;
+    if(!loaded){
+        Preferences p;
+        if(!p.begin("oa-display",true)){lastFailedSave=millis();return false;}
+        announced=p.getUChar("reauthSpoken",0);
+        loaded=true;
+    }
+    for(int slot=0;slot<2;slot++){
+        uint8_t bit=1u<<slot;
+        auto action=signInAlert::decide(signInState[slot].load(),announced&bit,!muted.load()&&volume.load()>0);
+        if(action==signInAlert::Action::None)continue;
+        uint8_t next=action==signInAlert::Action::Announce?announced|bit:announced&~bit;
+        Preferences p;
+        // Commit before attempting speech, so reboot or an interrupted clip cannot replay it.
+        if(!p.begin("oa-display",false)||p.putUChar("reauthSpoken",next)!=sizeof(next)){
+            lastFailedSave=millis();return false;
+        }
+        announced=next;
+        if(action==signInAlert::Action::Announce){
+            alert=Alert{kSignIn,slot};
+            return true;
+        }
+    }
+    return false;
 }
 void worker(void*) {
     Alert alert;
     for(;;) {
-        if(xQueueReceive(queue,&alert,portMAX_DELAY)!=pdTRUE)continue;
+        if(!nextSignInAlert(alert)&&xQueueReceive(queue,&alert,pdMS_TO_TICKS(500))!=pdTRUE)continue;
         if(muted.load()||!ready.load())continue;
-        if(alert.type>=6&&!alert.preview&&!batteryWarningEligible(alert.type==7))continue;
+        bool battery=alert.type==6||alert.type==7;
+        if(battery&&!alert.preview&&!batteryWarningEligible(alert.type==7))continue;
+        if(alert.type==kSignIn&&signInState[alert.account].load()!=signInAlert::State::Required)continue;
+        const auto& message=messages[alert.type];
+        size_t nameSamples=0;
+        if(!battery){
+            const auto& name=accountNames[alert.account];
+            if(!unpack(name,speech)){failed.fetch_add(1);continue;}
+            nameSamples=name.pcmBytes/sizeof(uint16_t);
+        }
+        if(!unpack(message,speech+nameSamples)){failed.fetch_add(1);continue;}
         i2s_zero_dma_buffer(kI2sPort);digitalWrite(kAmpEnable,LOW);vTaskDelay(pdMS_TO_TICKS(15));
-        bool ok=chime(alert.type>=6?(alert.type==7?0:5):alert.type);
-        if(alert.type>=6){if(ok)ok=voice(voice_battery_low);}
-        else ok=ok&&(alert.account==0?voice(voice_primary):voice(voice_secondary))&&tone(0,100);
-        if(ok)switch(alert.type){case 0:ok=voice(voice_exhausted);break;case 1:ok=voice(voice_reset);break;case 2:ok=voice(voice_banked_used);break;case 3:ok=voice(voice_banked_gained);break;case 4:ok=voiceCompressed(voice_warning_10,sizeof(voice_warning_10),voice_warning_10_pcm_bytes);break;case 5:ok=voiceCompressed(voice_warning_5,sizeof(voice_warning_5),voice_warning_5_pcm_bytes);break;}
+        bool ok=chime(battery?(alert.type==7?0:5):alert.type==kSignIn?6:alert.type);
+        const auto* pcm=reinterpret_cast<const int16_t*>(speech);
+        if(ok&&nameSamples)ok=writeSamples(pcm,nameSamples)&&tone(0,100);
+        if(ok)ok=writeSamples(pcm+nameSamples,message.pcmBytes/sizeof(int16_t));
         if(ok){tone(0,80);played.fetch_add(1);}else if(!muted.load())failed.fetch_add(1);
         vTaskDelay(pdMS_TO_TICKS(80));digitalWrite(kAmpEnable,HIGH);i2s_zero_dma_buffer(kI2sPort);
         vTaskDelay(pdMS_TO_TICKS(350));
@@ -127,10 +181,8 @@ void worker(void*) {
 void audioBegin() {
     pinMode(kAmpEnable,OUTPUT);digitalWrite(kAmpEnable,HIGH);
     Preferences p;p.begin("oa-display",true);muted=false;volume=p.getUInt("volume",kDefaultVolume);p.end();
-    // Confirm the on-chip decoder and its PSRAM workspace before reporting
-    // audio ready. This also covers a new image's OTA health check.
-    if(!voiceCompressed(voice_warning_10,sizeof(voice_warning_10),voice_warning_10_pcm_bytes,false)||
-       !voiceCompressed(voice_warning_5,sizeof(voice_warning_5),voice_warning_5_pcm_bytes,false))return;
+    // Verify every clip on the hardware before reporting ready to the updater.
+    if(!prepareSpeech()){free(decoder);free(speech);return;}
     if(!initI2s())return;
     if(!codecEs8311Begin()){i2s_driver_uninstall(kI2sPort);return;}
     queue=xQueueCreate(8,sizeof(Alert));
@@ -141,6 +193,10 @@ bool audioQueueAlert(int type,int account) {
     if(!ready.load() || type<0||type>5||account<0||account>1)return false;
     if(muted.load())return true;
     Alert a{type,account};return xQueueSend(queue,&a,0)==pdTRUE;
+}
+void audioObserveSignIn(int account,bool required,bool healthy) {
+    signInState[account]=required?signInAlert::State::Required:
+        healthy?signInAlert::State::Healthy:signInAlert::State::Unknown;
 }
 void audioToggleMute() {muted=!muted.load();if(muted)digitalWrite(kAmpEnable,HIGH);}
 bool audioQueueBatteryWarning(bool critical,bool preview){
