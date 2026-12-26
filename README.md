@@ -13,7 +13,7 @@ A standalone desk display for two ChatGPT/Codex accounts: allowance, credits, ba
 - Reads both accounts directly over verified HTTPS. No running Mac, PC, Raspberry Pi, or cloud bridge is required.
 - Updates on a 30-second polling cycle and animates countdowns every second.
 - Shows remaining included allowance, subscription credits, banked reset count, and earliest returned expiration.
-- Estimates time until included allowance is exhausted using recent and historical consumption. Shows confidence and a sensitivity range; estimates are conditional on future usage continuing at a similar pace.
+- Shows the most limiting measured Codex window on each card. Its percentage, reset timer and estimated time to exhaustion use the same window. Tap the card for the forecast range and other meters. Estimates assume a similar pace of use.
 - Announces 10%, 5%, exhaustion, detected resets, inferred banked-reset use, and newly gained resets. Speech and chimes are embedded and work offline.
 - Keeps history, warning latches, and alert volume through reboot. The default volume is 100%. Tap the speaker to adjust the volume or mute until reboot.
 - Uses a distinct chime and names the account when sign-in is required. Each account is announced once per sign-out, including across reboots.
@@ -85,6 +85,8 @@ python tools/quotapanel.py ports
 | `alert warning_5 --account 2` | Play a local demo; does not change account data |
 
 ## Before relying on it
+
+With a paired panel, run `python tools/wifi_update.py health` for a quick check of both data feeds, history, display and sound. A **1/2** indicator means one account still has fresh data.
 
 If an account shows **SIGN IN AGAIN**, run `python tools/wifi_update.py reauth` on the same network using your existing device profile. It opens the affected accounts in your default browser and verifies fresh usage and banked resets. Use `python tools/quotapanel.py reauth` over USB as a fallback. See [setup and recovery](docs/SETUP.md).
 

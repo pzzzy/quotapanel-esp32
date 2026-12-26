@@ -8,7 +8,7 @@
 - [LJ Speech dataset](https://keithito.com/LJ-Speech-Dataset/): public-domain-in-the-US recordings and transcripts, aligned by Keith Ito from Linda Johnson's LibriVox readings. The model card is preserved in LJ-Speech-MODEL_CARD.md.
 - Model/config checksums: voice-model.json. Clip text, duration and SHA-256: voice/manifest.json.
 
-Optional regeneration:
+The optional regeneration tools now pin Piper 1.9.1. The shipped clips retain their original generator metadata. To regenerate them, run
 
 ```sh
 python -m pip install -r requirements-voices.txt

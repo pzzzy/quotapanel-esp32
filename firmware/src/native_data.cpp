@@ -7,41 +7,19 @@
 #include <algorithm>
 namespace {
 using historyjournal::Record;
-using historyjournal::MAGIC;
 using historyjournal::hashBytes;
 const uint32_t CAPACITY=32768;
-Record* history=nullptr;uint32_t count=0,cursor=0;
 const esp_partition_t* partition=nullptr;
-bool journalReady=false;
 struct FlashStorage {
     uint32_t size()const{return partition?partition->size:0;}
     bool read(uint32_t at,void* out,size_t size){return partition&&esp_partition_read(partition,at,out,size)==ESP_OK;}
     bool write(uint32_t at,const void* data,size_t size){return partition&&esp_partition_write(partition,at,data,size)==ESP_OK;}
     bool erase(uint32_t at,size_t size){return partition&&esp_partition_erase_range(partition,at,size)==ESP_OK;}
 } flash;
-historyjournal::Journal<FlashStorage> journal(flash);
+historyjournal::History<FlashStorage> history(flash);
 JsonDocument previous[2],events;uint64_t eventSequence=0;
 uint32_t hash(const String& s){return hashBytes(s.c_str(),s.length());}
 String key(JsonObject w){return w["bucket"].as<String>()+":"+w["slot"].as<String>()+":"+String(w["minutes"].as<int>());}
-void remember(const Record& r){history[cursor]=r;cursor=(cursor+1)%CAPACITY;if(count<CAPACITY)count++;}
-bool add(uint32_t identity,uint32_t window,uint32_t reset,uint32_t at,float used,bool force=false) {
-    if(!history||!at||!std::isfinite(used)||used<0||used>100)return false;
-    const Record* latest=nullptr;const Record* saved=nullptr;
-    for(uint32_t n=0;n<count;n++){const auto &r=history[n];
-        if(r.identity==identity&&r.window==window&&r.reset==reset&&r.at==at&&r.used==used)return true;
-        if(r.identity==identity&&r.window==window){
-            if(!latest||r.at>latest->at)latest=&r;
-            if(r.sequence&&(!saved||r.at>saved->at))saved=&r;
-        }
-    }
-    if(latest&&latest->at==at&&latest->used==used&&latest->reset==reset)return true;
-    Record r{MAGIC,0,identity,window,reset,at,used,0};
-    bool durable=true;
-    if(force||historyjournal::checkpoint(r,latest,saved))durable=journalReady&&journal.append(r);
-    // Keep useful live observations even if flash is unavailable; retry saving
-    // on subsequent polls, and report the failure instead of hiding it.
-    remember(r);return journalReady&&durable;
-}
 int64_t utcDate(const char* value) {
     if(!value)return 0;int y,m,d,hh,mm,ss;
     if(sscanf(value,"%d-%d-%dT%d:%d:%d",&y,&m,&d,&hh,&mm,&ss)!=6||!strchr(value,'Z')||m<1||m>12||d<1||d>31||hh>23||mm>59||ss>60)return 0;
@@ -64,9 +42,9 @@ void windows(JsonArray out,JsonObject limit,const String& bucket,const String& n
         double used=source["used_percent"].is<double>()?source["used_percent"].as<double>():NAN;
         w["used"]=nullptr;w["remaining"]=nullptr;if(std::isfinite(used)&&used>=0&&used<=100){w["used"]=used;w["remaining"]=100-used;}
         uint32_t reset=source["reset_at"]|0u;w["reset"]=reset?JsonVariant(source["reset_at"]):JsonVariant();
-        uint32_t window=hash(key(w));w["historyHealthy"]=std::isfinite(used)&&add(identity,window,reset,now,used);
+        uint32_t window=hash(key(w));w["historyHealthy"]=history.add(identity,window,reset,now,used);
         std::vector<nativeforecast::Sample> samples;
-        for(uint32_t n=0;n<count;n++){auto &r=history[n];if(r.identity==identity&&r.window==window&&r.reset==reset&&r.at>=now-86400&&r.at<=now)samples.push_back({(double)r.at,r.used});}
+        for(uint32_t n=0;n<history.size();n++){auto &r=history[n];if(r.identity==identity&&r.window==window&&r.reset==reset&&r.at>=now-86400&&r.at<=now)samples.push_back({(double)r.at,r.used});}
         forecast(w["forecast"].to<JsonObject>(),nativeforecast::estimate(samples,100-used,reset,now));
     }
 }
@@ -118,21 +96,24 @@ void alerts(int slot,const String& identity,JsonObject account,int64_t now,bool 
 }
 }
 bool nativeDataBegin(){
-    if(history)return journalReady;
+    static bool initialized=false;
+    if(initialized)return true;
     partition=esp_partition_find_first(ESP_PARTITION_TYPE_DATA,(esp_partition_subtype_t)0x40,"history");
-    if(!partition)return false;
-    history=(Record*)ps_calloc(CAPACITY,sizeof(Record));if(!history)return false;
-    journalReady=journal.restore([](const Record& r){remember(r);});
+    // History is optional. Polling, sign-in and warning baselines must still
+    // start if the partition is missing, unreadable or PSRAM is exhausted.
+    history.begin((Record*)ps_calloc(CAPACITY,sizeof(Record)),CAPACITY);
     events.to<JsonArray>();Preferences p;if(p.begin("oa-native",true,"accounts")){for(int i=0;i<2;i++)deserializeJson(previous[i],p.getString(("prior"+String(i)).c_str(),"{}"));p.end();}
-    return journalReady;
+    initialized=true;
+    return true;
 }
-uint32_t nativeHistoryCount(){return count;}
+uint32_t nativeHistoryCount(){return history.size();}
+bool nativeHistoryPersistent(){return history.persistent();}
 bool nativeDataSeed(const String& identity,JsonObject input){
     if(!nativeDataBegin())return false;
     String name=input["window"]|"";uint32_t reset=input["reset"]|0u;if(!name.length()||!input["samples"].is<JsonArray>())return false;
     for(JsonArray sample:input["samples"].as<JsonArray>()){
         if(sample.size()!=2||!sample[0].is<double>()||!sample[1].is<double>())return false;
-        if(!add(hash(identity),hash(name),reset,sample[0].as<uint32_t>(),sample[1].as<float>(),true))return false;
+        if(!history.add(hash(identity),hash(name),reset,sample[0].as<uint32_t>(),sample[1].as<float>(),true))return false;
     }return true;
 }
 bool nativeDataBaseline(int slot,const String& identity,JsonObject prior){
@@ -154,15 +135,23 @@ void nativeDataUpdate(int slot,const String& identity,JsonObject usage,JsonObjec
     JsonArray ws=out["windows"].to<JsonArray>();windows(ws,usage["rate_limit"].as<JsonObject>(),"codex","codex",hash(identity),now);
     windows(ws,usage["code_review_rate_limit"].as<JsonObject>(),"code_review","Code review",hash(identity),now);
     for(JsonObject more:usage["additional_rate_limits"].as<JsonArray>())windows(ws,more["rate_limit"].as<JsonObject>(),more["metered_feature"]|"additional",more["limit_name"]|"Additional",hash(identity),now);
-    JsonObject choice;double minimum=1e30;bool partial=false,hasNormal=false;
-    for(JsonObject w:ws)if(w["bucket"].as<String>()=="codex")hasNormal=true;
-    for(JsonObject w:ws){if(hasNormal&&w["bucket"].as<String>()!="codex")continue;JsonObject f=w["forecast"];
-        String state=f["state"]|"";partial|=state!="estimate"&&state!="exhausted";
-        if(choice.isNull())choice=w;
-        if(!f["seconds"].isNull()&&f["seconds"].as<double>()<minimum){minimum=f["seconds"];choice=w;}
+    nativeforecast::WindowChoice choice;
+    int index=0;
+    for(JsonObject w:ws){
+        if(w["bucket"]=="codex"){
+            JsonObject f=w["forecast"];
+            choice.consider(index,f["state"]=="exhausted",f["seconds"]|-1.0,
+                            f["resetPossible"]==true,f["resetFirst"]==true);
+        }
+        ++index;
     }
-    if(!choice.isNull()){out["forecast"]=choice["forecast"];out["forecast"]["window"]=choice["label"];out["forecast"]["partial"]=partial;}
-    else{out["forecast"]["state"]="unavailable";out["forecast"]["seconds"]=nullptr;}
+    if(choice.index>=0){
+        JsonObject selected=ws[choice.index];
+        out["forecast"]=selected["forecast"];
+        out["forecast"]["window"]=selected["label"];
+        out["forecast"]["windowIndex"]=choice.index;
+        out["forecast"]["partial"]=choice.partial;
+    }else{out["forecast"]["state"]="unavailable";out["forecast"]["seconds"]=nullptr;}
     alerts(slot,identity,out,now);
 }
 void nativeDataEvents(JsonArray output,int64_t now){for(JsonObject e:events.as<JsonArray>())if(now-e["at"].as<int64_t>()<600)output.add(e);}

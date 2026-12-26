@@ -168,6 +168,17 @@ def window_key(w):
     return f"{w['bucket']}:{w.get('slot', 'primary')}:{w.get('minutes')}"
 
 
+def _window_priority(f):
+    # Match nativeforecast::WindowChoice. Prefer exhaustion before reset,
+    # then an uncertain reset, then a reset even at the fastest pace.
+    if f["state"] == "exhausted":
+        return (0, 0)
+    if f["seconds"] is None:
+        return (4, 0)
+    rank = 3 if f["resetFirst"] else 2 if f["resetPossible"] else 1
+    return (rank, f["seconds"])
+
+
 class History:
     def __init__(self, path):
         self.path = Path(path)
@@ -223,22 +234,16 @@ class History:
                 )
             self.db.execute("DELETE FROM samples WHERE at<?", (now - 28 * 86400,))
             self.db.commit()
-        normal = [w for w in account["windows"] if w["bucket"] == "codex"] or account[
-            "windows"
-        ]
-        forecasts = [(w, w["forecast"]) for w in normal]
-        finite = [pair for pair in forecasts if pair[1]["seconds"] is not None]
-        choice = (
-            min(finite, key=lambda p: p[1]["seconds"])
-            if finite
-            else (forecasts[0] if forecasts else None)
-        )
-        account["forecast"] = (
-            dict(choice[1]) if choice else {"state": "unavailable", "seconds": None}
-        )
-        account["forecast"]["partial"] = any(
-            f["state"] not in ("estimate", "exhausted") for _, f in forecasts
-        )
-        if choice:
-            account["forecast"]["window"] = choice[0]["label"]
+        windows = account["windows"]
+        codex = [i for i, w in enumerate(windows) if w["bucket"] == "codex"]
+        if codex:
+            choice = min(codex, key=lambda i: _window_priority(windows[i]["forecast"]))
+            account["forecast"] = dict(
+                windows[choice]["forecast"],
+                window=windows[choice]["label"],
+                windowIndex=choice,
+                partial=any(windows[i]["forecast"]["seconds"] is None for i in codex),
+            )
+        else:
+            account["forecast"] = {"state": "unavailable", "seconds": None}
         return account

@@ -207,9 +207,71 @@ def pair(path, port):
     return profile
 
 
+def health(status):
+    """Print a compact local check without account IDs, tokens, or network addresses."""
+    connection = status.get("connection", {})
+    accounts = connection.get("accounts", [])
+    audio = status.get("audio", {})
+    ready = (
+        status.get("state") == "ready"
+        and not status.get("pendingVerify")
+        and not status.get("updating")
+        and status.get("loopAgeMs", 3000) < 3000
+    )
+    print(
+        f"QuotaPanel {status.get('version', '?')}  ·  sequence {status.get('sequence', '?')}  ·  "
+        f"{status.get('state', 'unknown')}  ·  display loop {status.get('loopAgeMs', '?')} ms ago"
+    )
+    if "wifiRssiDbm" in status:
+        print(
+            f"Wi-Fi {status['wifiRssiDbm']} dBm  ·  poll {connection.get('pollDurationMs', '?')} ms"
+        )
+    healthy = ready and status.get("accountsHealthy") and len(accounts) == 2
+    for slot, label in enumerate(("PRIMARY", "SECONDARY")):
+        account = accounts[slot] if slot < len(accounts) else {}
+        age = account.get("ageSeconds")
+        requests = {
+            r.get("endpoint"): r.get("http") for r in account.get("requests", [])
+        }
+        good = False
+        if account.get("reauthRequired"):
+            state = f"sign in again  ·  python tools/wifi_update.py reauth --account {slot+1}"
+        elif not account.get("ok"):
+            state = account.get("error") or "waiting for first poll"
+        elif age is not None and age > 90:
+            state = f"stale ({age}s old)"
+        elif age is None and "pollDurationMs" in connection:
+            state = "freshness unknown"
+        elif any(requests.get(name) != 200 for name in ("usage", "reset-credits")):
+            state = "data unverified"
+        else:
+            state = f"live ({age}s old)" if age is not None else "last poll OK"
+            good = True
+        healthy = healthy and good
+        print(
+            f"{label:9}  {state}  ·  usage {requests.get('usage', '–')}  ·  resets {requests.get('reset-credits', '–')}"
+        )
+    persistent = connection.get("historyPersistent")
+    storage = {
+        True: "saved",
+        False: "storage unavailable",
+        None: "persistence unknown",
+    }[persistent]
+    print(f"History {connection.get('historySamples', '?')} samples ({storage})")
+    sound = "muted" if audio.get("muted") else f"{audio.get('volume', '?')}%"
+    print(
+        f"Audio {sound if audio.get('ready') else 'unavailable'}  ·  playback failures {audio.get('failed', '?')}"
+    )
+    return bool(healthy and audio.get("ready") and persistent is not False)
+
+
 def upload(profile, bundle, public_key, host=None):
     before = request(profile, "GET", "/v1/status", host=host, timeout=10)
     info = verify(bundle, public_key, floor=before["minimumSequence"])
+    if account_targets(before.get("connection", {})):
+        raise RuntimeError(
+            "Boot verification needs both accounts. Run python tools/wifi_update.py reauth before uploading."
+        )
     try:
         request(profile, "POST", "/v1/update", bundle, host=host)
     except IdentityError:
@@ -300,12 +362,22 @@ def reauth_operation(profile, host, action, **fields):
     except IdentityError:
         raise
     except (OSError, http.client.HTTPException):
-        # If the response was lost, ask for this job's result without resending an OAuth code.
-        result = send("result")
+        # A lost acknowledgement can follow a successful code exchange.
+        # Only query the original job. Never resubmit a one-time code.
+        result = {"state": "queued"}
     end = time.monotonic() + 100
-    while result.get("state") in ("queued", "running") and time.monotonic() < end:
+    while result.get("state") in ("queued", "running"):
+        if time.monotonic() >= end:
+            raise TimeoutError(
+                "No sign-in result received. Check Wi-Fi health before starting another sign-in."
+            )
         time.sleep(1)
-        result = send("result")
+        try:
+            result = send("result")
+        except IdentityError:
+            raise
+        except (OSError, http.client.HTTPException):
+            continue
     if result.get("error") or result.get("state") != "complete":
         raise RuntimeError(
             result.get("error", result.get("state", "Unknown sign-in result"))
@@ -343,7 +415,13 @@ def reauth(profile, host, account, no_browser):
         )
         end = time.monotonic() + 120
         while time.monotonic() < end:
-            connection = status().get("connection", {})
+            try:
+                connection = status().get("connection", {})
+            except IdentityError:
+                raise
+            except (OSError, http.client.HTTPException):
+                time.sleep(2)
+                continue
             accounts = connection.get("accounts", [])
             if (
                 connection.get("polls", 0) > completed["polls"]
@@ -365,7 +443,7 @@ def main():
     p = sub.add_parser("pair")
     p.add_argument("--port")
     p.add_argument("--profile", type=Path, default=ROOT / ".local/ota-device.json")
-    for name in ("status", "upload", "reauth", "reboot"):
+    for name in ("status", "health", "upload", "reauth", "reboot"):
         p = sub.add_parser(name)
         p.add_argument("--profile", type=Path, default=ROOT / ".local/ota-device.json")
         p.add_argument(
@@ -412,6 +490,13 @@ def main():
                     request(profile, "GET", "/v1/status", host=args.host), indent=2
                 )
             )
+        elif args.command == "health":
+            if not health(
+                request(profile, "GET", "/v1/status", host=args.host, timeout=15)
+            ):
+                raise SystemExit(
+                    "Panel needs attention. Use status for full diagnostics."
+                )
         elif args.command == "reauth":
             reauth(profile, args.host, args.account, args.no_browser)
         elif args.command == "reboot":

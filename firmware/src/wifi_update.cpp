@@ -168,7 +168,13 @@ void wifiUpdateAccountHealth(bool healthy){accountsHealthy=healthy;if(healthy)he
 bool wifiUpdateBusy(){return busy.load();}
 void wifiUpdateStatus(JsonObject status){
     JsonDocument connection;deserializeJson(connection,nativeClientCommand("STATUS"));
+    int64_t now=time(nullptr);
+    for(JsonObject account:connection["accounts"].as<JsonArray>()){
+        int64_t last=account["lastSuccess"]|0LL;
+        if(last&&now>=last)account["ageSeconds"]=now-last;
+    }
     status["connection"]=connection;
+    status["wifiRssiDbm"]=WiFi.RSSI();
     status["wifiReauth"]=true;
     batteryStatus(status["battery"].to<JsonObject>());
     auto audio=status["audio"].to<JsonObject>();audio["ready"]=audioReady();audio["muted"]=audioMuted();audio["volume"]=audioVolume();audio["played"]=audioPlayed();audio["failed"]=audioFailed();

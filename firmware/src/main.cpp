@@ -10,6 +10,7 @@
 #include "wifi_update.h"
 #include "firmware_version.h"
 #include "battery_monitor.h"
+#include "panel_policy.h"
 #include <esp_task_wdt.h>
 
 XiaozhiDisplay lcd;
@@ -27,7 +28,8 @@ bool soundPage=false,volumeSaveFailed=false;
 constexpr int volumeLeft=26,volumeRight=294;
 int pendingVolume=-1, displayedVolume=-1;
 uint64_t lastAlert=0;
-String alertBanner;uint32_t bannerUntil=0;
+String alertBanner;
+panel::BannerTimer bannerTimer;
 uint8_t* capturedFrame=nullptr;
 uint32_t nextDraw = 0;
 bool restartRequested=false;
@@ -77,12 +79,16 @@ String countdown(int64_t reset,int64_t now) {
 }
 String creditText(JsonVariant a) {
     if(a["unlimited"]==true)return "UNLIMITED";
-    if(a["credits"].isNull())return "--";
-    double val=String(a["credits"].as<const char*>()).toDouble();
-    if(val<1000)return String(val, val==floor(val)?0:1);
+    JsonVariantConst balance=a["credits"];
+    JsonString raw=balance.as<JsonString>();
+    double val=balance.is<double>()?panel::creditAmount(balance.as<double>()):
+        panel::creditAmount(raw.c_str(),raw.size());
+    if(!std::isfinite(val))return "--";
+    if(std::fabs(val)<1000)return String(val, val==floor(val)?0:1);
     // Preserve actual balance to whole credits; never label it as dollars.
-    String s=String((unsigned long)floor(val));
+    String s=String((unsigned long)std::fabs(val));
     for(int i=(int)s.length()-3;i>0;i-=3)s=s.substring(0,i)+","+s.substring(i);
+    if(val<0)return "-"+s;
     return s;
 }
 String bankText(JsonVariant a) { return a["banked"].isNull()?"--":String(a["banked"].as<int>()); }
@@ -122,7 +128,9 @@ void drawCard(JsonVariant a,int index,int y,int64_t now,bool connected) {
     text(a["label"]|"ACCOUNT",20,y+7,color);
     String plan=a["plan"]|"unknown";plan.toUpperCase();
     right(unavailable?"STALE":plan,300,y+7,unavailable?AMBER:MUTED);
-    JsonVariant w=a["windows"][0], f=a["forecast"];
+    JsonVariant f=a["forecast"], w;
+    if(f["windowIndex"].is<unsigned>())w=a["windows"][f["windowIndex"].as<unsigned>()].as<JsonVariant>();
+    text(w["label"]|"",90,y+7,MUTED);
     bool known=!w["remaining"].isNull();
     int remaining=known?(int)round(w["remaining"].as<float>()):0;
     uint32_t level=!known?MUTED:remaining<=5?RED:remaining<=15?AMBER:color;
@@ -143,12 +151,16 @@ void drawCard(JsonVariant a,int index,int y,int64_t now,bool connected) {
 void drawDetails(JsonVariant a,int64_t now,bool connected) {
     uint32_t color=accent(detailPage);bool unavailable=!connected||stale(a,now);
     text("< BACK",12,12,color);
-    right(a["label"]|"ACCOUNT",308,12,color);text(audioMuted()?"SOUND OFF":"SOUND ON",115,12,audioMuted()?AMBER:MUTED);
+    bool audible=audioReady()&&panel::audible(audioMuted(),audioVolume());
+    right(a["label"]|"ACCOUNT",308,12,color);text(audible?"SOUND ON":"SOUND OFF",115,12,audible?MUTED:AMBER);
     canvas.drawFastHLine(12,30,296,0x293C51);
     JsonArray windows=a["windows"].as<JsonArray>();
+    if(detailWindow<0)detailWindow=a["forecast"]["windowIndex"]|0;
     if(detailWindow>=(int)windows.size())detailWindow=0;
     JsonVariant w=windows[detailWindow], f=w["forecast"];
-    text(String(w["label"]|"WINDOW")+" REMAINING",14,42,MUTED);
+    String name=w["name"]|"";name.toUpperCase();
+    text(name.substring(0,46),14,33,color);
+    text(String(w["label"]|"WINDOW")+" REMAINING",14,44,MUTED);
     large(w["remaining"].isNull()?"--":String((int)round(w["remaining"].as<float>()))+"%",14,58,color);
     text("RESET IN",155,48,MUTED);text(countdown(w["reset"]|0LL,now),155,66,WHITE);
     if(w["reset"].as<int64_t>()>0){time_t ts=w["reset"].as<int64_t>();struct tm t;localtime_r(&ts,&t);char buffer[32];strftime(buffer,sizeof(buffer),"%a %b %d %I:%M%p",&t);text(buffer,155,82,MUTED);}
@@ -173,14 +185,15 @@ void drawDetails(JsonVariant a,int64_t now,bool connected) {
     String note=unavailable?(a["error"].isNull()?"STALE - RECONNECTING":a["error"].as<String>()):f["resetPossible"]==true?"RESET MAY ARRIVE BEFORE EXHAUSTION":f["rate"].isNull()?"LEARNING FROM MEASURED QUOTA USE":String(f["confidence"]|"LOW")+" CONF / "+String(f["rate"].as<double>(),1)+"%/H / "+durationText(f["coverageSeconds"]|0)+" DATA";
     if(a["reauthRequired"]==true)note="RUN WI-FI REAUTH FROM SETUP TOOL";
     if(!unavailable&&f["historical"]==true)note="PAST PACE / LOW CONF / "+durationText(f["historyAgeSeconds"]|0)+" OLD";
-    if(w["historyHealthy"]==false)note="HISTORY NOT SAVED / CHECK DEVICE";
+    if(!unavailable&&w["historyHealthy"]==false)note="HISTORY NOT SAVED / CHECK DEVICE";
     text(note,12,222,unavailable||w["historyHealthy"]==false?AMBER:MUTED);
     if(windows.size()>1)text("TAP RIGHT: NEXT WINDOW",12,233,MUTED);
 }
 void speakerIcon() {
-    uint32_t color=!audioReady()?RED:audioMuted()?AMBER:MUTED;
+    bool audible=audioReady()&&panel::audible(audioMuted(),audioVolume());
+    uint32_t color=!audioReady()?RED:audible?MUTED:AMBER;
     canvas.fillRect(296,13,4,7,color);canvas.fillTriangle(300,13,305,9,305,24,color);
-    if(audioMuted())canvas.drawLine(295,8,310,24,color);
+    if(!audible)canvas.drawLine(295,8,310,24,color);
     else {canvas.drawLine(308,12,310,15,color);canvas.drawLine(310,15,310,19,color);canvas.drawLine(310,19,308,22,color);}
 }
 void drawVolume() {
@@ -267,7 +280,7 @@ void processAlerts(JsonDocument& doc,int64_t now) {
         int64_t age=now-(event["at"]|0LL);
         if(kind>=0 && account>=0 && account<2 && age>=0 && age<120) {
             if(!audioQueueAlert(kind,account))break;
-            alertBanner=String(account==0?"PRIMARY: ":"SECONDARY: ")+messages[kind];bannerUntil=millis()+10000;
+            alertBanner=String(account==0?"PRIMARY: ":"SECONDARY: ")+messages[kind];bannerTimer.start(millis());
         }
         lastAlert=id;changed=true;
     }
@@ -281,6 +294,7 @@ void draw() {
     if(body.length())deserializeJson(doc,body);
     int64_t now=doc["now"].as<int64_t>()+(uint32_t)(millis()-received)/1000;
     processAlerts(doc,now);
+    bool showBanner=bannerTimer.visible(millis());
     if(soundPage) {
         drawSound();
     } else if(powerPage) {
@@ -299,14 +313,22 @@ void draw() {
         else {
             text("QUOTAPANEL",12,10,WHITE,2);
             batteryBadge();
-            bool live=net=="LIVE" && !stale(doc["accounts"][0],now) && !stale(doc["accounts"][1],now) && millis()-received<freshness;
-            canvas.fillCircle(242,17,3,live?MINT:AMBER);right(live?"LIVE":"STALE",282,13,live?MINT:AMBER);speakerIcon();
-            drawCard(doc["accounts"][0],0,30,now,WiFi.status()==WL_CONNECTED && millis()-received<freshness);drawCard(doc["accounts"][1],1,130,now,WiFi.status()==WL_CONNECTED && millis()-received<freshness);
+            bool connected=WiFi.status()==WL_CONNECTED && millis()-received<freshness;
+            int fresh=connected?(!stale(doc["accounts"][0],now)+!stale(doc["accounts"][1],now)):0;
+            bool live=net=="LIVE"&&fresh==2;
+            canvas.fillCircle(242,17,3,live?MINT:AMBER);
+            right(live?"LIVE":fresh==1?"1/2":"STALE",282,13,live?MINT:AMBER);speakerIcon();
+            drawCard(doc["accounts"][0],0,30,now,connected);
+            drawCard(doc["accounts"][1],1,130,now,connected);
             int64_t updated=min(doc["accounts"][0]["updated"].as<int64_t>(),doc["accounts"][1]["updated"].as<int64_t>());
             String age=updated>0?String((long)(now-updated))+"s":"--";
-            if((int32_t)(bannerUntil-millis())>0)text(alertBanner,12,232,MINT);
+            if(showBanner)text(alertBanner,12,232,MINT);
             else if(doc["accounts"][0]["reauthRequired"]==true||doc["accounts"][1]["reauthRequired"]==true){
-                text("SIGN IN AGAIN / WI-FI SETUP TOOL",12,232,AMBER);
+                bool first=doc["accounts"][0]["reauthRequired"]==true;
+                bool second=doc["accounts"][1]["reauthRequired"]==true;
+                String command="python tools/wifi_update.py reauth";
+                if(first!=second)command+=first?" --account 1":" --account 2";
+                text(command,12,232,AMBER);
             }else if(!doc["retryAt"].isNull()){
                 text("RETRY IN "+String((long)max(0LL,doc["retryAt"].as<int64_t>()-now))+"s",12,232,AMBER);
                 right("TAP FOR DETAILS",308,232,MUTED);
@@ -347,7 +369,7 @@ void touch() {
         else if(detailPage<0&&y<30&&x>=145&&x<235){powerPage=true;}
         else if(detailPage>=0&&y<30&&x<100){detailPage=-1;}
         else if(y<30){} // Header labels are not account or sound buttons.
-        else if(detailPage<0){detailPage=y<128?0:1;detailWindow=0;}
+        else if(detailPage<0){detailPage=y<128?0:1;detailWindow=-1;}
         else if(x>160 && y>32){detailWindow++;String body;xSemaphoreTake(stateLock,portMAX_DELAY);body=packet;xSemaphoreGive(stateLock);JsonDocument d;deserializeJson(d,body);if(d["accounts"][detailPage]["windows"].size()<=1)detailPage=-1;}
         else detailPage=-1;
         if(pendingVolume<0)nextDraw=0;
@@ -434,7 +456,7 @@ void serialCommands() {
                 int kind=-1,account=0;sscanf(line.c_str(),"ALERT %d %d",&kind,&account);
                 Serial.println(audioQueueAlert(kind,account)?"OK ALERT":"ERROR AUDIO");
             } else if(line.startsWith("VOLUME ")) {Serial.println(audioSetVolume(line.substring(7).toInt())?"OK VOLUME":"ERROR VOLUME STORAGE");
-            } else if(line.startsWith("VIEW ")) {detailPage=line.substring(5).toInt();if(detailPage<0||detailPage>1)detailPage=-1;detailWindow=0;nextDraw=0;Serial.println("OK VIEW");}
+            } else if(line.startsWith("VIEW ")) {detailPage=line.substring(5).toInt();if(detailPage<0||detailPage>1)detailPage=-1;detailWindow=-1;nextDraw=0;Serial.println("OK VIEW");}
             else if(line.startsWith("CONFIG "))configure(line.substring(7));
 
             line="";
@@ -473,7 +495,7 @@ void loop() {
     bool key=digitalRead(XZ_BOOT_KEY)==LOW;
     if(key&&!pressed){pressedAt=millis();longPress=false;}
     if(key&&pressed&&!longPress&&millis()-pressedAt>=1500){audioToggleMute();longPress=true;nextDraw=0;}
-    if(!key&&pressed&&!longPress){if(soundPage)soundPage=false;else if(powerPage){powerPage=false;powerConfirm=false;}else{detailPage=detailPage<0?0:detailPage==0?1:-1;detailWindow=0;}nextDraw=0;}
+    if(!key&&pressed&&!longPress){if(soundPage)soundPage=false;else if(powerPage){powerPage=false;powerConfirm=false;}else{detailPage=detailPage<0?0:detailPage==0?1:-1;detailWindow=-1;}nextDraw=0;}
     pressed=key;
     static uint32_t lastVolumeDraw=0;
     uint32_t now=millis();

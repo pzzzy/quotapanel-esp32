@@ -16,6 +16,7 @@
 #include <time.h>
 #include <esp_sntp.h>
 #include "recovery_policy.h"
+#include "quota_payload.h"
 #include <algorithm>
 #include <atomic>
 #include "native_roots.h"
@@ -43,6 +44,13 @@ BrowserFlow browserFlows[2]; // USB and Wi-Fi each own their pending browser ses
 std::atomic<bool> enabled{false};
 bool storageReady=false;
 JsonDocument cached[2];uint32_t nextPoll=0,pollCount=0,pollFailures=0,consecutiveFailures=0;
+recovery::Cooldown cooldown[2];
+uint32_t slotFailures[2]={};
+void clearAccountCache(int slot){
+    cached[slot].clear();
+    cooldown[slot].start(millis(),0);
+    slotFailures[slot]=0;
+}
 void publish(JsonDocument &doc) {
     if(wifiJobActive){
         JsonDocument safe;
@@ -159,6 +167,8 @@ void accountReads(JsonDocument &session,JsonArray requests) {
         response["firstError"]=failure;
     };
     read("usage","https://chatgpt.com/backend-api/wham/usage");
+    JsonObject usage=requests[requests.size()-1];
+    if(usage["http"].as<int>()!=200 && (usage["retryAfter"]|0u)>0)return;
     read("reset-credits","https://chatgpt.com/backend-api/wham/rate-limit-reset-credits");
 }
 String base64url(const uint8_t* bytes,size_t length) {
@@ -210,7 +220,7 @@ void browserComplete(const String &input,JsonDocument &report) {
     if(exchange["http"].as<int>()!=200||!acceptTokens(body,expected,session)){report["error"]="exchange_or_account_mismatch";return;}
     JsonDocument other;if(loadSession(1-slot,other)&&other["account"].as<String>()==session["account"].as<String>()){report["error"]="account_already_paired_in_other_slot";return;}
     if(!saveSession(slot,session)){report["error"]="session_storage_failed";return;}
-    cached[slot].clear();nextPoll=millis();consecutiveFailures=0;
+    clearAccountCache(slot);nextPoll=millis();consecutiveFailures=0;
     report["account"]=session["account"];
     report["slot"]=slot;report["authenticated"]=true;report["persisted"]=true;report["expires"]=session["expires"];
     if(wifiJobActive)report["polls"]=pollCount;
@@ -256,7 +266,7 @@ void login(const String &input,JsonDocument &report) {
     if(exchange["http"].as<int>()!=200 || !acceptTokens(body,expected,session)){report["error"]="exchange_or_account_mismatch";return;}
     JsonDocument other;if(loadSession(1-slot,other)&&other["account"].as<String>()==session["account"].as<String>()){report["error"]="account_already_paired_in_other_slot";return;}
     if(!saveSession(slot,session)){report["error"]="session_storage_failed";return;}
-    cached[slot].clear();nextPoll=millis();consecutiveFailures=0;
+    clearAccountCache(slot);nextPoll=millis();consecutiveFailures=0;
     report["account"]=session["account"];
     report["authenticated"]=true;report["persisted"]=true;report["expires"]=session["expires"];
     accountReads(session,requests);
@@ -348,8 +358,18 @@ void pollAccounts(){
     uint32_t pollStarted=millis();
     // Keep the last complete per-account diagnostics visible during network I/O.
     JsonDocument status;status["native"]=true;status["epoch"]=(int64_t)time(nullptr);
-    bool all=true,any=false;uint32_t retryAfter=0;
+    bool all=true,any=false;
     for(int slot=0;slot<2;slot++){
+        JsonObject summary=status["accounts"][slot].to<JsonObject>();
+        if(cooldown[slot].remaining(millis())){
+            all=false;
+            summary["ok"]=false;
+            summary["error"]=cached[slot]["error"];
+            summary["reauthRequired"]=cached[slot]["reauthRequired"];
+            summary["reason"]="retry_after";
+            summary["requests"].to<JsonArray>();
+            continue;
+        }
         JsonDocument session,report;report["requests"].to<JsonArray>();
         bool loaded=loadSession(slot,session);
         int64_t now=time(nullptr);
@@ -357,24 +377,30 @@ void pollAccounts(){
         if(loaded)refreshSession(slot,session,report,renew,true);
         else {report["error"]=storageReady?"no_device_session":"account_storage_unavailable";report["reauthRequired"]=storageReady;}
         bool unauthorized=false;
-        for(JsonObject r:report["requests"].as<JsonArray>())if(r["http"]==401&&r["endpoint"]=="usage")unauthorized=true;
+        for(JsonObject r:report["requests"].as<JsonArray>())if(r["http"]==401&&r["endpoint"]=="usage"&&!(r["retryAfter"]|0u))unauthorized=true;
         if(unauthorized&&!renew&&loaded&&recovery::retryUnauthorized(now,session["issued"].as<int64_t>(),session["earliestRefresh"].as<int64_t>())){
             report.clear();report["requests"].to<JsonArray>();refreshSession(slot,session,report,true);
         }
-        for(JsonObject r:report["requests"].as<JsonArray>())retryAfter=std::max(retryAfter,std::min(3600u,r["retryAfter"]|0u));
+        uint32_t retryAfter=0;
         JsonObject usage,credits;
         for(JsonObject r:report["requests"].as<JsonArray>()){
-            if(r["http"].as<int>()!=200)continue;
+            if(r["http"].as<int>()!=200){
+                if(r["endpoint"]!="token-refresh")retryAfter=std::max(retryAfter,r["retryAfter"]|0u);
+                continue;
+            }
             if(r["endpoint"].as<String>()=="usage")usage=r["data"].as<JsonObject>();
             if(r["endpoint"].as<String>()=="reset-credits")credits=r["data"].as<JsonObject>();
         }
-        bool valid=report["error"].isNull()&&!usage.isNull()&&!credits.isNull()&&credits["credits"].is<JsonArray>()&&credits["available_count"].is<int>()&&loaded&&usage["account_id"].as<String>()==session["account"].as<String>();
+        bool valid=loaded&&report["error"].isNull()&&!report.overflowed()&&
+                   quota::usable(usage,credits,session["account"]|"");
+        cooldown[slot].start(millis(),retryAfter);
+        slotFailures[slot]=valid?0:slotFailures[slot]+1;
         if(valid){any=true;cached[slot].clear();nativeDataUpdate(slot,session["account"].as<String>(),usage,credits,cached[slot].to<JsonObject>(),time(nullptr));}
         else {all=false;cached[slot]["label"]=slot==0?"PRIMARY":"SECONDARY";cached[slot]["error"]=accountError(report);}
         bool reauth=report["reauthRequired"]|false;
         audioObserveSignIn(slot,reauth,valid);
         cached[slot]["reauthRequired"]=reauth;
-        JsonObject summary=status["accounts"][slot].to<JsonObject>();summary["ok"]=valid;
+        summary["ok"]=valid;
         summary["error"]=cached[slot]["error"];summary["expires"]=report["expires"];
         summary["reauthRequired"]=reauth;
         if(!report["error"].isNull())summary["reason"]=report["error"];
@@ -388,15 +414,30 @@ void pollAccounts(){
     }
     wifiUpdateAccountHealth(all);
     pollCount++;if(!all){pollFailures++;consecutiveFailures++;}else consecutiveFailures=0;
-    uint32_t waitMs=any&&!retryAfter?30000:recovery::retryMs(consecutiveFailures,retryAfter);
-    nextPoll=any&&millis()-pollStarted<waitMs?pollStarted+waitMs:millis()+(all?1000:waitMs);
-    JsonDocument data;data["version"]=1;data["source"]="esp32";data["now"]=(int64_t)time(nullptr);
+    uint32_t finished=millis(),elapsed=finished-pollStarted;
+    uint32_t remaining[]={cooldown[0].remaining(finished),cooldown[1].remaining(finished)};
+    uint32_t waitMs=recovery::nextDelay(any,elapsed,consecutiveFailures,remaining[0],remaining[1]);
+    nextPoll=finished+waitMs;
+    int64_t now=time(nullptr),retryAt=0;
+    for(int slot=0;slot<2;slot++){
+        JsonObject summary=status["accounts"][slot];
+        summary["consecutiveFailures"]=slotFailures[slot];
+        summary["lastSuccess"]=cached[slot]["updated"];
+        if(!summary["ok"].as<bool>() && !summary["reauthRequired"].as<bool>()){
+            int64_t retry=now+(std::max(waitMs,remaining[slot])+999)/1000;
+            summary["retryAt"]=retry;
+            if(!retryAt||retry<retryAt)retryAt=retry;
+        }
+    }
+    JsonDocument data;data["version"]=1;data["source"]="esp32";data["now"]=now;
     data["connection"]=all?"LIVE":any?"PARTIAL DATA":"RETRYING";
-    if(!all)data["retryAt"]=(int64_t)time(nullptr)+waitMs/1000;
+    if(retryAt)data["retryAt"]=retryAt;
     JsonArray accounts=data["accounts"].to<JsonArray>();for(auto &a:cached)accounts.add(a.as<JsonObject>());
     nativeDataEvents(data["alerts"].to<JsonArray>(),time(nullptr));String value;serializeJson(data,value);nativePublishPacket(value);
     status["state"]="complete";status["polls"]=pollCount;status["failedPolls"]=pollFailures;
-    status["historySamples"]=nativeHistoryCount();status["nextPollSeconds"]=waitMs/1000;status["heap"]=ESP.getFreeHeap();status["psramFree"]=ESP.getFreePsram();status["stackFree"]=uxTaskGetStackHighWaterMark(nullptr);publish(status);
+    status["historySamples"]=nativeHistoryCount();status["historyPersistent"]=nativeHistoryPersistent();
+    status["pollDurationMs"]=elapsed;status["nextPollSeconds"]=(waitMs+999)/1000;
+    status["heap"]=ESP.getFreeHeap();status["psramFree"]=ESP.getFreePsram();status["stackFree"]=uxTaskGetStackHighWaterMark(nullptr);publish(status);
 }
 void worker(void*) {
     bool wasOnline=false;
@@ -428,7 +469,7 @@ void worker(void*) {
             JsonDocument input;
             if(deserializeJson(input,command->substring(7))||input["confirm"].as<String>()!="FORGET_ACCOUNT"||!input["slot"].is<int>()||input["slot"].as<int>()<0||input["slot"].as<int>()>1)report["error"]="invalid_forget_request";
             else{
-                int slot=input["slot"];Preferences p;enabled=false;cached[slot].clear();
+                int slot=input["slot"];Preferences p;enabled=false;clearAccountCache(slot);
                 if(!p.begin("oa-native",false,"accounts"))report["error"]="forget_storage_failed";
                 else {
                     String accountKey="account"+String(slot),priorKey="prior"+String(slot);

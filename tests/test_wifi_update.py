@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from wifi_update import sign, verify, PinnedHTTPS, private_write, upload, IdentityError
-from wifi_update import reauth, reauth_operation, reboot
+from wifi_update import health, reauth, reauth_operation, reboot
 from flash import verify_bundle
 
 
@@ -86,6 +86,129 @@ class WifiUpdate(unittest.TestCase):
             reauth({}, None, None, False)
         self.assertEqual(login.call_args.args[:2], (0, False))
         self.assertEqual(get.call_count, 3)
+
+    def test_health_distinguishes_fresh_stale_and_incomplete_data(self):
+        slot = {
+            "ok": True,
+            "ageSeconds": 90,
+            "requests": [
+                {"endpoint": "usage", "http": 200},
+                {"endpoint": "reset-credits", "http": 200},
+            ],
+        }
+        connection = {
+            "accounts": [slot, slot],
+            "pollDurationMs": 13000,
+            "historyPersistent": True,
+        }
+        status = {
+            "state": "ready",
+            "loopAgeMs": 150,
+            "audio": {"ready": True, "volume": 0},
+            "accountsHealthy": True,
+            "connection": connection,
+        }
+        with patch("builtins.print"):
+            self.assertTrue(health(status))
+            for change in (
+                {"pendingVerify": True},
+                {"state": "updating"},
+                {"loopAgeMs": 3000},
+                {"audio": {"ready": False}},
+                {"accountsHealthy": False},
+            ):
+                self.assertFalse(health({**status, **change}))
+            for change in (
+                {"historyPersistent": False},
+                {"accounts": [slot]},
+                {"accounts": [slot, {**slot, "ageSeconds": 91}]},
+                {"accounts": [slot, {**slot, "ageSeconds": None}]},
+                {"accounts": [slot, {**slot, "requests": slot["requests"][:1]}]},
+            ):
+                self.assertFalse(
+                    health({**status, "connection": {**connection, **change}})
+                )
+            # Earlier firmware has no per-slot timestamp or storage diagnostics.
+            old = {k: v for k, v in slot.items() if k != "ageSeconds"}
+            self.assertTrue(health({**status, "connection": {"accounts": [old, old]}}))
+
+    def test_health_names_affected_account_without_dumping_the_report(self):
+        with patch("builtins.print") as output:
+            self.assertFalse(
+                health(
+                    {
+                        "connection": {
+                            "accounts": [
+                                {},
+                                {"reauthRequired": True, "private": "hidden"},
+                            ]
+                        }
+                    }
+                )
+            )
+        lines = " ".join(c.args[0] for c in output.call_args_list)
+        self.assertIn("reauth --account 2", lines)
+        self.assertNotIn("hidden", lines)
+
+    def test_signed_out_device_is_recovered_before_attempting_upload(self):
+        before = {
+            "minimumSequence": 99,
+            "connection": {"accounts": [{"reauthRequired": True}, {}]},
+        }
+        with patch("wifi_update.request", return_value=before) as send:
+            with self.assertRaisesRegex(RuntimeError, "reauth"):
+                upload({}, self.bundle, self.key.public_key())
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(send.call_args.args[1], "GET")
+
+    def test_interrupted_sign_in_retries_only_the_result_query(self):
+        with (
+            patch(
+                "wifi_update.request",
+                side_effect=[
+                    TimeoutError(),
+                    TimeoutError(),
+                    {"state": "running"},
+                    OSError(),
+                    {"state": "complete", "persisted": True},
+                ],
+            ) as send,
+            patch("wifi_update.time.sleep"),
+        ):
+            self.assertTrue(
+                reauth_operation({}, None, "finish", code="once")["persisted"]
+            )
+        jobs = [json.loads(c.args[3]) for c in send.call_args_list]
+        self.assertEqual(jobs[1:], [{"action": "result", "id": jobs[0]["id"]}] * 4)
+
+    def test_reauth_stops_on_identity_change(self):
+        with (
+            patch(
+                "wifi_update.request",
+                side_effect=[{"state": "queued"}, IdentityError("pin")],
+            ) as send,
+            patch("wifi_update.time.sleep"),
+        ):
+            with self.assertRaises(IdentityError):
+                reauth_operation({}, None, "finish", code="once")
+        self.assertEqual(send.call_count, 2)
+
+    def test_sign_in_survives_connection_loss_during_verification(self):
+        with (
+            patch(
+                "wifi_update.request",
+                side_effect=[
+                    {"wifiReauth": True},
+                    TimeoutError(),
+                    {"connection": {"polls": 2, "accounts": [{}, {"ok": True}]}},
+                ],
+            ),
+            patch("wifi_update.browser_login", return_value={"polls": 1}) as login,
+            patch("wifi_update.time.sleep"),
+            patch("builtins.print"),
+        ):
+            reauth({}, None, 2, False)
+        login.assert_called_once()
 
     def test_signature_image_and_metadata_are_all_bound(self):
         self.assertEqual(verify(self.bundle, self.key.public_key())["sequence"], 100)
