@@ -17,12 +17,18 @@ Pairing creates a unique TLS certificate/private key for the board and a random 
 
 The updater uses the board's unique `quotapanel-….local` mDNS name. If local name resolution is unavailable, supply `--host <board-IP>`; the same certificate pin is still mandatory. The initial address is also saved as `lastAddress` in the private profile. On Linux, `.local` resolution may require your distribution's mDNS resolver. No USB connection is needed to change the address used by the client.
 
+## Checking the panel
+
+Run `python tools/wifi_update.py health` on the same network. It prints a short report with the running version, display loop age, results for usage and reset credits, history and sound. Alpha.10 adds Wi-Fi signal strength, polling duration, the age of each account's last good reading and history persistence. The tool exits with a nonzero status when the panel needs attention or is still starting. Muting the speaker or setting volume to zero is a valid preference.
+
+Use `python tools/wifi_update.py status` for the underlying diagnostics. The `failedPolls` total includes cycles with one unavailable account since the last boot. Check `accounts` for the current result, consecutive failed attempts and any retry deadline per account. A server cooldown can skip attempts for one account while the other stays live. Both commands are read-only.
+
 ## Installing an update
 
-Download the `.qpu` asset from a release. Use the updater and public verification key from the repository:
+Check both accounts first. The uploader flags a known sign-in requirement before writing because a pending update needs both accounts to pass its boot checks. Download the `.qpu` asset from a release. Use the updater and public verification key from the repository:
 
 ```sh
-python tools/wifi_update.py upload quotapanel-esp32-v0.1.0-alpha.4.qpu --profile .local/ota-device.json
+python tools/wifi_update.py upload quotapanel-esp32-v0.1.0-alpha.10.qpu --profile .local/ota-device.json
 ```
 
 The computer verifies the signature, complete image hash and release sequence before uploading. The board independently checks the signature before erasing an inactive slot, checks the streamed hash and ESP image structure, then selects that slot and reboots. Keep power connected while it updates. The tool waits for the new firmware to confirm its health; HTTP acceptance alone is not reported as success. If reboot interrupts the final acknowledgement, it checks the authenticated running version and health without blindly resending the image.
@@ -34,6 +40,8 @@ The factory application remains a recovery copy; subsequent updates alternate be
 ## Reauthorizing an existing account
 
 With alpha.8 or later, run `python tools/wifi_update.py reauth` using the same local device profile and network as firmware updates. It opens your default browser and forwards the one-time callback to the board over pinned HTTPS. The ESP32 exchanges the code and verifies a fresh usage poll. Add `--account 1` or `--account 2` to choose a slot explicitly.
+
+If a browser tab fails before returning to the tool, stop that attempt with Ctrl+C and run the command again. Use the newest tab and the original account for that slot. After the callback, the tool can retry checking the job result and fresh data if the network drops. It sends each browser code only once. If the outcome is uncertain, check `health` before starting over.
 
 Initial account pairing, slot replacement and device profile setup use USB. During reauthorization the firmware verifies the identity already paired to the slot. The computer is only needed while signing in.
 
@@ -58,9 +66,9 @@ For every release, increment `QP_SEQUENCE` in `firmware/src/firmware_version.h`,
 
 ```sh
 python tools/wifi_update.py sign firmware/.pio/build/quotapanel-esp32/firmware.bin \
-  --sequence 107 --version 0.1.0-alpha.5 \
+  --sequence 121 --version 0.1.0-alpha.10 \
   --key /private/path/release-key.pem \
-  --output dist/quotapanel-esp32-v0.1.0-alpha.5.qpu
+  --output dist/quotapanel-esp32-v0.1.0-alpha.10.qpu
 ```
 
 The example's sequence/version must match the compiled release. The first boot rejects mismatched embedded release metadata. Never reuse a sequence for a different image. Publish the `.qpu`, checksums, corresponding project/dependency sources, and USB recovery bundle. Ordinary CI can build and test without the private key; signing is a separate maintainer operation.

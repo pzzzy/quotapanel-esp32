@@ -44,6 +44,28 @@ inline uint32_t retryMs(unsigned failures, uint32_t retryAfterSeconds) {
     uint32_t server = (retryAfterSeconds>3600?3600:retryAfterSeconds)*1000;
     return delays[index]>server?delays[index]:server;
 }
+// Keep a server's Retry-After relative to the failed response, even when the
+// other account takes a long time to poll or the millisecond counter wraps.
+class Cooldown {
+    uint32_t started=0,duration=0;
+public:
+    void start(uint32_t now,uint32_t seconds){
+        started=now;
+        duration=(seconds>3600?3600:seconds)*1000;
+    }
+    uint32_t remaining(uint32_t now){
+        uint32_t elapsed=now-started;
+        if(elapsed>=duration){duration=0;return 0;}
+        return duration-elapsed;
+    }
+};
+inline uint32_t nextDelay(bool any,uint32_t elapsed,unsigned failures,uint32_t first,uint32_t second){
+    // Preserve the normal start-to-start cadence for a healthy peer. If both
+    // accounts are cooling down, wait for the first one that can be polled.
+    if(first&&second)return first<second?first:second;
+    if(!any)return retryMs(failures,0);
+    return elapsed<29000?30000-elapsed:1000;
+}
 inline const char* requestError(int http,int tls) {
     if(http<0) return tls==-0x2700||tls==-0x3000 ? "TLS CERTIFICATE ERROR" : "CONNECTION FAILED";
     if(http==401) return "SIGN IN AGAIN";

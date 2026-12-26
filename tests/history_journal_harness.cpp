@@ -7,10 +7,11 @@
 using namespace historyjournal;
 struct Flash {
     std::vector<uint8_t> bytes=std::vector<uint8_t>(16384,0xff);
-    int torn=-1;bool failErase=false,failRead=false;unsigned erases=0;
+    int torn=-1,readsLeft=-1;bool failErase=false,failRead=false;unsigned erases=0;
     uint32_t size()const{return bytes.size();}
     bool read(uint32_t at,void* out,size_t n){
-        assert(at+n<=bytes.size());if(failRead)return false;
+        assert(at+n<=bytes.size());if(failRead||readsLeft==0)return false;
+        if(readsLeft>0)readsLeft--;
         memcpy(out,bytes.data()+at,n);return true;
     }
     bool erase(uint32_t at,size_t n){
@@ -27,7 +28,64 @@ struct Flash {
 Record sample(uint32_t at,float used=10,uint32_t identity=1,uint32_t window=2,uint32_t reset=2100000){
     return Record{MAGIC,0,identity,window,reset,at,used,0};
 }
+void testHistoryFallback(){
+    Flash f;History<Flash> history(f);Record buffer[4];
+    history.begin(nullptr,4);
+    assert(!history.add(1,2,2100000,2000000,10));
+    assert(!history.persistent()&&history.size()==0);
+    // A missing partition still allows live estimates.
+    f.bytes.clear();history.begin(buffer,4);
+    for(unsigned i=0;i<3;i++)assert(!history.add(1,2,2100000,2000000+i*300,10+i));
+    assert(!history.persistent()&&history.size()==3);
+    std::vector<nativeforecast::Sample> live;
+    for(unsigned i=0;i<history.size();i++)live.push_back({(double)history[i].at,history[i].used});
+    assert(nativeforecast::estimate(live,88,2100000,2000600).rate==12);
+
+    // Discard a partial scan and never erase or write with an unknown head.
+    f=Flash{};history.begin(buffer,4);
+    assert(history.add(1,2,2100000,2000000,10));
+    assert(history.add(1,2,2100000,2000300,11));
+    auto bytes=f.bytes;f.readsLeft=1;history.begin(buffer,4);
+    assert(!history.persistent()&&history.size()==0);
+    f.readsLeft=-1;
+    assert(!history.add(1,2,2100000,2000600,12));
+    assert(history.size()==1&&f.bytes==bytes);
+    history.begin(buffer,4);
+    assert(history.persistent()&&history.size()==2);
+
+    // An interrupted write leaves the observation in RAM. Another account's
+    // success cannot mask the failure. Retry even when usage is now flat.
+    f.torn=5;
+    assert(!history.add(1,2,2100000,2000600,11));
+    assert(!history.add(1,2,2100000,2000600,11));
+    assert(!history.persistent()&&history.size()==3&&history[2].sequence==0);
+    f.torn=-1;
+    assert(history.add(9,2,2100000,2000601,12));
+    assert(!history.persistent());
+    assert(history.add(1,2,2100000,2000630,11));
+    assert(history.persistent()&&history.size()==4&&valid(history[0]));
+    history.begin(buffer,4);assert(history.size()==4&&history[3].at==2000630);
+
+    // A failure on a decrease must retry even if the next reading rebounds.
+    f.failRead=true;
+    assert(!history.add(1,2,2100000,2000660,10));f.failRead=false;
+    assert(history.add(1,2,2100000,2000690,11));
+    assert(history.persistent()&&valid(history[1]));
+
+    // Readback can fail after programming succeeded. Preserve that first
+    // observation and give the retry a strictly newer sequence.
+    f=Flash{};history.begin(buffer,4);f.readsLeft=1;
+    assert(!history.add(1,2,2100000,2000000,10));
+    assert(history.size()==1&&!history.persistent());
+    f.readsLeft=-1;
+    assert(history.add(1,2,2100000,2000030,11));
+    history.begin(buffer,4);
+    assert(history.persistent()&&history.size()==2&&f.erases==1);
+    assert(history[0].at==2000000&&history[1].at==2000030);
+    assert(newer(history[1].sequence,history[0].sequence));
+}
 int main(){
+    testHistoryFallback();
     Flash flash;Journal<Flash> journal(flash);std::vector<Record> loaded;
     assert(journal.restore([&](const Record& r){loaded.push_back(r);}));assert(loaded.empty());
     auto first=sample(2000000);assert(checkpoint(first,nullptr,nullptr));assert(journal.append(first));assert(valid(first));

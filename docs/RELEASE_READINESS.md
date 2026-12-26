@@ -1,5 +1,11 @@
 # Release readiness
 
+## Alpha.10 reliability checks
+
+Host tests cover single-account cooldowns, quota selection across overlapping windows, malformed balances, muted battery warnings, long uptime, history read/write failures, interrupted sign-in verification and Wi-Fi health reporting. The firmware job also runs a quota payload harness against the exact ArduinoJson dependency. Hardware checks for each version are recorded in its GitHub prerelease notes.
+
+The panel now supports signed Wi-Fi updates, reboot, reauthorization, once-only sign-in alerts and a saved volume slider. The remaining release criteria below still apply.
+
 ## Alpha.4 signed Wi-Fi updates
 
 54 host tests cover signed image/metadata integrity, wrong signing keys, replay/downgrade, size/version bounds, the native metadata parser, certificate-pin enforcement before credential transmission, private profile permissions, OTA migration bounds and interrupted-acknowledgement recovery without retransmission, alongside existing forecasting/journal/alert tests.
@@ -51,7 +57,6 @@ Post-flash USB checks exposed a repeatable need for an explicit USB-UART reset a
 ## Useful next features
 
 - One-account operation, custom labels and adjustable quiet hours.
-- A visible reauthorization-needed state with a guided setup path.
 - Cell-specific battery-percentage validation and ambient/idle dimming. Alpha.5 measures voltage and estimates percentage; charge/current sensing requires additional hardware.
 - Provider adapters with explicit, supported authentication/data contracts.
 

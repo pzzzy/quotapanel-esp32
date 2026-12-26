@@ -181,6 +181,59 @@ class TestForecast(unittest.TestCase):
             self.assertEqual(a["forecast"]["window"], "WEEK")
             h.db.close()
 
+    def test_reset_cannot_hide_a_limiting_weekly_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            h = History(Path(tmp) / "history.db")
+            short = {
+                "bucket": "codex",
+                "slot": "primary",
+                "minutes": 300,
+                "label": "5 HOUR",
+                "reset": T + 1800,
+                "used": 80,
+                "remaining": 20,
+            }
+            week = {
+                "bucket": "codex",
+                "slot": "secondary",
+                "minutes": 10080,
+                "label": "WEEK",
+                "reset": T + 86400,
+                "used": 70,
+                "remaining": 30,
+            }
+            review = dict(week, bucket="code_review", used=100, remaining=0)
+            h.seed("one", short, ramp(start=50))
+            h.seed("one", week, ramp(start=40))
+            a = {"windows": [short, review, week]}
+            h.update("one", a, T)
+            self.assertTrue(short["forecast"]["resetFirst"])
+            self.assertEqual(short["forecast"]["seconds"], 7200)
+            self.assertEqual(a["forecast"]["seconds"], 10800)
+            self.assertEqual(a["forecast"]["windowIndex"], 2)
+            self.assertEqual(a["forecast"]["window"], "WEEK")
+            self.assertFalse(a["forecast"]["partial"])
+            week.update(used=100, remaining=0)
+            h.update("one", a, T + 30)
+            self.assertEqual(a["forecast"]["state"], "exhausted")
+            self.assertEqual(a["forecast"]["windowIndex"], 2)
+            h.db.close()
+
+    def test_unmeasured_windows_keep_first_codex_and_never_use_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            h = History(Path(tmp) / "history.db")
+            review = dict(bucket="code_review", used=100, remaining=0, label="WEEK")
+            a = {"windows": [review]}
+            h.update("one", a, T)
+            self.assertEqual(a["forecast"]["state"], "unavailable")
+            self.assertNotIn("windowIndex", a["forecast"])
+            w = dict(bucket="codex", used=10, remaining=90, label="5 HOUR")
+            a["windows"].extend([w, dict(w, slot="secondary", label="WEEK")])
+            h.update("one", a, T + 30)
+            self.assertEqual(a["forecast"]["windowIndex"], 1)
+            self.assertTrue(a["forecast"]["partial"])
+            h.db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

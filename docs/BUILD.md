@@ -23,6 +23,8 @@ The output is `dist/firmware`. Package only bootloader.bin, partitions.bin, firm
 | LovyanGFX | 1.2.30 |
 | ArduinoJson | 7.4.3 |
 
+After a build, run the additional quota payload check with `c++ -std=c++17 -fsanitize=address,undefined -Ifirmware/.pio/libdeps/quotapanel-esp32/ArduinoJson/src tests/quota_payload_harness.cpp -o .local/quota-test && .local/quota-test` after creating the `.local` directory. The firmware CI job runs the same check.
+
 The checked-in PCM header is the firmware input. Optional voice regeneration requires `requirements-voices.txt` and the exact model/config hashes in `assets/voice-model.json`; see assets/README.md. Normal builds do not download a speech model.
 
 CI runs host tests, a clean firmware build, asset checks and release packaging. Local compiler paths are remapped before compilation and checked when packaging. Precompiled toolchain libraries can retain their upstream public builder paths. Timestamps and toolchain host differences may prevent byte-for-byte identity; checksums identify a particular artifact, not an unproven reproducible-build guarantee.

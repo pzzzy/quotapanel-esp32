@@ -59,10 +59,70 @@ public:
         Record next=r;next.magic=MAGIC;next.sequence=sequence+1;
         if(!next.sequence)next.sequence=1; // zero marks a RAM-only sample
         next.crc=hashBytes(&next,sizeof(next)-4);
-        if(!storage.write(index*sizeof(Record),&next,sizeof(next)))return false;
+        // A write may reach flash even if its acknowledgement or readback
+        // fails. Never reuse its sequence or erase it on a readback retry.
+        sequence=next.sequence;
+        const uint32_t offset=index*sizeof(Record);
+        if(!storage.write(offset,&next,sizeof(next)))return false;
+        index=(index+1)%slots;
         Record verify;
-        if(!storage.read(index*sizeof(Record),&verify,sizeof(verify))||memcmp(&next,&verify,sizeof(next)))return false;
-        sequence=next.sequence;index=(index+1)%slots;found=true;r=next;return true;
+        if(!storage.read(offset,&verify,sizeof(verify))||memcmp(&next,&verify,sizeof(next)))return false;
+        found=true;r=next;return true;
+    }
+};
+
+// The live ring also works without a writable journal. A partial restore
+// cannot establish the newest sequence or where it is safe to erase.
+template<class Storage> class History {
+    Journal<Storage> journal;
+    Record* records=nullptr;
+    uint32_t capacity=0,count=0,cursor=0,unsaved=0;
+    bool ready=false;
+
+    // Sequence zero records only exist in RAM, so their unused checksum can
+    // flag a failed checkpoint without growing the ring or changing flash.
+    static bool retry(const Record& r){return !r.sequence&&r.crc!=0;}
+    void remember(const Record& r){
+        if(count==capacity&&retry(records[cursor]))unsaved--;
+        records[cursor]=r;
+        if(retry(r))unsaved++;
+        cursor=(cursor+1)%capacity;
+        if(count<capacity)count++;
+    }
+public:
+    explicit History(Storage& storage):journal(storage){}
+    void begin(Record* buffer,uint32_t slots){
+        records=buffer;capacity=buffer?slots:0;
+        count=cursor=unsaved=0;
+        ready=capacity&&journal.restore([this](const Record& r){remember(r);});
+        if(!ready)count=cursor=0; // Ignore incomplete history until a clean boot.
+    }
+    uint32_t size()const{return count;}
+    const Record& operator[](uint32_t i)const{return records[i];}
+    bool persistent()const{return ready&&!unsaved;}
+    bool add(uint32_t identity,uint32_t window,uint32_t reset,uint32_t at,float used,bool force=false){
+        if(!capacity||!at||!std::isfinite(used)||used<0||used>100)return false;
+        const Record *latest=nullptr,*saved=nullptr;
+        Record *pending=nullptr,*duplicate=nullptr;
+        for(uint32_t i=0;i<count;i++){
+            auto& r=records[i];
+            if(r.identity!=identity||r.window!=window)continue;
+            if(r.reset==reset&&r.at==at&&r.used==used)duplicate=&r;
+            if(!latest||r.at>latest->at)latest=&r;
+            if(r.sequence&&(!saved||r.at>saved->at))saved=&r;
+            if(retry(r))pending=&r;
+        }
+        if(duplicate&&(!force||duplicate->sequence))return ready&&!pending;
+        Record r{MAGIC,0,identity,window,reset,at,used,0};
+        if(ready&&(force||pending||checkpoint(r,latest,saved))){
+            if(!journal.append(r))r.crc=1;
+            if(pending){pending->crc=0;unsaved--;}
+        }
+        if(duplicate){
+            *duplicate=r;
+            if(retry(r))unsaved++;
+        }else remember(r);
+        return ready&&!retry(r);
     }
 };
 }

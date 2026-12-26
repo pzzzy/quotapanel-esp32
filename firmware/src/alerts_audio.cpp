@@ -12,6 +12,7 @@
 #include "voices.generated.h"
 #include "battery_monitor.h"
 #include "sign_in_alert.h"
+#include "panel_policy.h"
 namespace {
 constexpr int kI2cSda=16,kI2cScl=15,kAmpEnable=1;
 constexpr i2s_port_t kI2sPort=I2S_NUM_0;
@@ -32,6 +33,7 @@ QueueHandle_t queue;
 std::atomic<bool> ready{false},muted{false};
 std::atomic<int> volume{kDefaultVolume};
 std::atomic<uint32_t> played{0},failed{0};
+bool audible(){return panel::audible(muted.load(),volume.load());}
 bool initI2s() {
     i2s_config_t config = {};
     config.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX);
@@ -62,7 +64,7 @@ bool initI2s() {
 bool writeSamples(const int16_t* mono,size_t count) {
     int16_t stereo[256];
     for(size_t offset=0;offset<count;offset+=128) {
-        if(muted.load())return false;
+        if(!audible())return false;
         size_t n=min((size_t)128,count-offset);
         int level=volume.load();
         for(size_t i=0;i<n;i++)stereo[i*2]=stereo[i*2+1]=(int32_t)mono[offset+i]*level/100;
@@ -135,7 +137,7 @@ bool nextSignInAlert(Alert& alert) {
     }
     for(int slot=0;slot<2;slot++){
         uint8_t bit=1u<<slot;
-        auto action=signInAlert::decide(signInState[slot].load(),announced&bit,!muted.load()&&volume.load()>0);
+        auto action=signInAlert::decide(signInState[slot].load(),announced&bit,audible());
         if(action==signInAlert::Action::None)continue;
         uint8_t next=action==signInAlert::Action::Announce?announced|bit:announced&~bit;
         Preferences p;
@@ -155,7 +157,7 @@ void worker(void*) {
     Alert alert;
     for(;;) {
         if(!nextSignInAlert(alert)&&xQueueReceive(queue,&alert,pdMS_TO_TICKS(500))!=pdTRUE)continue;
-        if(muted.load()||!ready.load())continue;
+        if(!audible()||!ready.load())continue;
         bool battery=alert.type==6||alert.type==7;
         if(battery&&!alert.preview&&!batteryWarningEligible(alert.type==7))continue;
         if(alert.type==kSignIn&&signInState[alert.account].load()!=signInAlert::State::Required)continue;
@@ -172,7 +174,7 @@ void worker(void*) {
         const auto* pcm=reinterpret_cast<const int16_t*>(speech);
         if(ok&&nameSamples)ok=writeSamples(pcm,nameSamples)&&tone(0,100);
         if(ok)ok=writeSamples(pcm+nameSamples,message.pcmBytes/sizeof(int16_t));
-        if(ok){tone(0,80);played.fetch_add(1);}else if(!muted.load())failed.fetch_add(1);
+        if(ok){tone(0,80);played.fetch_add(1);}else if(audible())failed.fetch_add(1);
         vTaskDelay(pdMS_TO_TICKS(80));digitalWrite(kAmpEnable,HIGH);i2s_zero_dma_buffer(kI2sPort);
         vTaskDelay(pdMS_TO_TICKS(350));
     }
@@ -191,7 +193,7 @@ void audioBegin() {
 }
 bool audioQueueAlert(int type,int account) {
     if(!ready.load() || type<0||type>5||account<0||account>1)return false;
-    if(muted.load())return true;
+    if(!audible())return true;
     Alert a{type,account};return xQueueSend(queue,&a,0)==pdTRUE;
 }
 void audioObserveSignIn(int account,bool required,bool healthy) {
@@ -200,7 +202,7 @@ void audioObserveSignIn(int account,bool required,bool healthy) {
 }
 void audioToggleMute() {muted=!muted.load();if(muted)digitalWrite(kAmpEnable,HIGH);}
 bool audioQueueBatteryWarning(bool critical,bool preview){
-    if(!ready.load()||muted.load())return false;
+    if(!ready.load()||!audible())return false;
     Alert a(critical?7:6,-1,preview);return xQueueSend(queue,&a,0)==pdTRUE;
 }
 bool audioSetVolume(int percent) {

@@ -33,6 +33,18 @@ int main(){
     assert(retryMs(5,0)==120000);assert(retryMs(6,0)==300000);
     assert(retryMs(UINT_MAX,0)==300000);assert(retryMs(1,120)==120000);
     assert(retryMs(1,UINT_MAX)==3600000);
+    Cooldown slots[2];
+    slots[0].start(UINT32_MAX-999,120);
+    assert(slots[0].remaining(0)==119000);
+    assert(slots[1].remaining(0)==0);
+    assert(nextDelay(true,17500,1,119000,0)==12500);
+    assert(nextDelay(true,31000,1,0,0)==1000);
+    assert(nextDelay(false,17500,2,50000,0)==15000);
+    slots[1].start(0,UINT_MAX);
+    assert(slots[1].remaining(0)==3600000);
+    assert(nextDelay(false,17000,2,slots[0].remaining(10000),slots[1].remaining(10000))==109000);
+    assert(slots[0].remaining(119000)==0);
+    assert(slots[0].remaining(UINT32_MAX)==0);
     assert(!strcmp(requestError(-1,-0x2700),"TLS CERTIFICATE ERROR"));
     assert(!strcmp(requestError(-1,-0x3000),"TLS CERTIFICATE ERROR"));
     assert(!strcmp(requestError(-1,0),"CONNECTION FAILED"));
