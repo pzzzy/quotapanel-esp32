@@ -21,7 +21,7 @@ The output is `dist/firmware`. Package only bootloader.bin, partitions.bin, firm
 | Framework source revision | dcc1105b0cf1322a437b354c336f2abf72b7e512 |
 | Xtensa ESP32-S3 compiler | 8.4.0+2021r2-patch5 |
 | LovyanGFX | 1.2.30 |
-| ArduinoJson | 7.4.2 |
+| ArduinoJson | 7.4.3 |
 
 The checked-in PCM header is the firmware input. Optional voice regeneration requires `requirements-voices.txt` and the exact model/config hashes in `assets/voice-model.json`; see assets/README.md. Normal builds do not download a speech model.
 
